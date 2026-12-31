@@ -104,21 +104,64 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 - **Passkey / WebAuthn 鉴权**：服务端不再保存任何密码或密码哈希。采用 `ring` + `ciborium` 原生实现 WebAuthn Level 2/3 验签（支持 `EdDSA` / `ES256` / `RS256`），校验 `origin`、`rpIdHash`、`challenge`（单次消费、5 分钟 TTL）、`UP` 标志及 `signCount` 防回滚（兼容云同步 Passkey 的 `signCount=0`）。
 - **多密钥与锁死恢复**：建议登录后在「设置 → 通行密钥」再绑定一把备用设备或 YubiKey；系统禁止删除最后一把密钥。若所有设备全部遗失，在宿主机删除 `DATA_DIR/passkeys.json` 并重启服务即可重新打印绑定码。
-- **存储格式**：凭据与 API Key 以 JSON 文件（`passkeys.json` / `apikeys.json`）存储于 `DATA_DIR`，采用「临时文件 + rename」原子写以避免崩溃损坏；删除密钥与吊销 API Key 均为软删除（置 `disabled` 并写入失效时间）。
+- **存储格式**：凭据与 API Key 以 JSON 文件（`passkeys.json` / `apikeys.json` / `mcp_clients.json` / `mcp_tokens.json`）存储于 `DATA_DIR`，采用「临时文件 + rename」原子写以避免崩溃损坏；删除密钥与吊销授权均为软删除（置 `disabled` 并写入失效时间）。
   > 评估说明：保留 JSON 存储方案并复用 `reqwest`/`rustls` 已引入的 `ring` + `base64` 与纯 Rust `ciborium`，保持静态 musl 单文件二进制精简、零 OpenSSL 依赖。
-- **Bearer 范围**：API Key 仅用于 `/api/controller/**` 的 ZeroTier 管理，不能访问 `/api/auth/*`。
+- **令牌隔离**：API Key（`ztk_...`）仅用于 `/api/controller/**`；MCP Access Token（`ztma_...`）仅用于 `/mcp`；浏览器会话 Cookie（`zt_session`）与管理接口 `/api/auth/*` 严格隔离，互不通用。
+
+## 能力分级授权（L1–L4 / 6 项可组合能力）
+
+MCP 智能体（AK/SK + Refresh Token）与外部 REST API Key（`ztk_...`）共用同一套 **4 级 6 项可组合能力模型**，支持一键选择预设等级或自由勾选任意能力组合，并可选限定可管理的网络白名单（`allowedNetworks`，留空表示不限制；限制后自动禁止创建新网络）：
+
+| 等级 | 能力 ID | 名称 | 风险 | MCP 工具（共 25 个） | REST 代理（`/api/controller/**`） |
+| --- | --- | --- | --- | --- | --- |
+| `L1` | `obs:read` | 观测只读 | 低 | 12：`zt_controller_status`、`zt_node_status`、`zt_list_networks`、`zt_get_network`、`zt_list_members`、`zt_get_member`、`zt_list_peers`、`zt_get_peer`、`zt_list_moons`、`zt_list_host_networks`、`zt_bond_show`、`zt_get_metrics` | 所有只读 `GET`（含 `/status`、`/health`、`/peer/{addr}`、`/moon`、`/host/network`、`/bond/show/{peer}`、`/metrics`、`/unstable/controller/*`） |
+| `L2` | `member:write` | 成员运维 | 中 | 3：`zt_authorize_member`、`zt_update_member`、`zt_batch_authorize_members` | `POST/PUT /network/{nwid}/member/{mid}` |
+| `L3` | `network:write` | 网络配置 | 高 | 2：`zt_create_network`、`zt_update_network` | `POST/PUT /network` 与 `POST/PUT /network/{nwid}`（不含 `rules`/`capabilities`/`tags`） |
+| `L3` | `rules:write` | 流规则与安全策略 | 高 | 1：`zt_update_network_rules` | `POST/PUT /network/{nwid}`（请求体含 `rules`/`capabilities`/`tags`） |
+| `L4` | `danger:delete` | 破坏性删除 | 极高 | 2：`zt_delete_member`、`zt_delete_network` | `DELETE /network/{nwid}`、`DELETE /network/{nwid}/member/{mid}` |
+| `L4` | `node:admin` | 宿主机节点与 Moon | 极高 | 5：`zt_orbit_moon`、`zt_deorbit_moon`、`zt_join_host_network`、`zt_leave_host_network`、`zt_bond_rotate` | `POST/PUT/DELETE /moon/{id}`、`/host/network/{nwid}`、`POST/PUT /bond/rotate/{peer}`、`/bond/setmtu/...` |
+
+- **预设组合**：`L1`（`obs:read`）、`L2`（`obs:read + member:write`）、`L3`（`L2 + network:write`）、`L3+`（`L3 + rules:write`）、`L4`（全部 6 项）。
+- **向后兼容**：旧值 `read` 自动映射为 `obs:read`；旧值 `write` 自动映射为 `obs:read + member:write + network:write + danger:delete`（共 19 个工具，不静默放开流规则或宿主机管理）。
+- **高危隔离**：代理层对所有调用方（含 Passkey 会话与 API Key）一律拒绝访问 `/config` 与 `/config/*`。
+
+## MCP 智能体接入（Streamable HTTP）
+
+后端内置无状态 MCP Streamable HTTP 服务，面向 AI 智能体开放 ZeroTier 管理工具（默认地址 `https://one.kedyy.com/lan/console/mcp`）：
+
+1. **签发 AK / SK**：在控制台「设置 → MCP 智能体接入（AK / SK）」中创建授权，选择能力预设或自定义组合、可选限定网络范围，并配置 **Access Token 有效期**（1 分钟–24 小时，默认 1 小时）与 **Refresh Token 有效期**（5 分钟–365 天，默认 7 天）。SK 仅在创建时显示一次。
+2. **换取令牌**（支持 JSON、`application/x-www-form-urlencoded` 及 `Authorization: Basic base64(ak:sk)`）：
+   ```bash
+   curl -sS -X POST 'https://one.kedyy.com/lan/console/api/mcp/token' \
+     -H 'Content-Type: application/json' \
+     -d '{"grant_type":"client_credentials","ak":"<AK>","sk":"<SK>"}'
+   ```
+3. **刷新令牌（自动轮换 + 绝对过期上限 + 重用检测）**：
+   每次刷新都会作废旧的 Access Token 和旧 Refresh Token，并保持最初签发的绝对过期时间（`refresh_expires_at`），确保总会话时长严格受 `Refresh Token` 有效期控制。若已轮换的旧 Refresh Token 被再次使用，服务端将立即吊销该令牌族下的所有令牌。
+   ```bash
+   curl -sS -X POST 'https://one.kedyy.com/lan/console/api/mcp/refresh' \
+     -H 'Content-Type: application/json' \
+     -d '{"refresh_token":"<REFRESH_TOKEN>"}'
+   ```
+4. **调用 MCP 工具**（`tools/list` 仅返回已授权等级的工具，每个工具描述均带 `[等级 · 能力ID]` 前缀）：
+   ```bash
+   curl -sS -X POST 'https://one.kedyy.com/lan/console/mcp' \
+     -H 'Authorization: Bearer <ACCESS_TOKEN>' \
+     -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+   ```
 
 ## CI / 发布
 
 - `.github/workflows/release.yml`：打 `v*` tag（或手动）时交叉编译
   `windows/amd64`、`macos/aarch64`、`linux-musl/{x86_64,aarch64}` 四个二进制，并创建 GitHub Release。
-- `.github/workflows/ci-selfhosted.yml`：主分支 push（或手动）时在自托管 Runner 构建前端与 `x86_64` musl 二进制。
+- `.github/workflows/ci-selfhosted.yml`：主分支 push（或手动）时在自托管 Runner 构建前端与 `x86_64` musl 二进制并部署到 `10.88.8.1:3000`。
 
 ## API 概览
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/auth/status` | 查询初始化状态、`rpId`、`rpName`、`origin` |
+| GET | `/api/auth/status` | 查询初始化状态、`rpId`、`rpName`、`origin`、`basePath`、`accessUrl` |
 | POST | `/api/auth/passkey/register/options` | 生成注册挑战（首次需 `setupToken`，已初始化需会话） |
 | POST | `/api/auth/passkey/register/verify` | 校验并保存 Passkey（首次绑定成功自动签发会话） |
 | POST | `/api/auth/passkey/login/options` | 生成可发现 Passkey 登录挑战 |
@@ -129,6 +172,14 @@ cargo build --release --target x86_64-unknown-linux-musl
 | GET | `/api/auth/passkeys` | 列出已绑定 Passkey（需会话） |
 | PUT | `/api/auth/passkeys/{id}` | 重命名 Passkey（需会话） |
 | DELETE | `/api/auth/passkeys/{id}` | 删除 Passkey（软删除，至少保留一把，需会话） |
-| GET/POST | `/api/auth/api-keys` | 列出 / 颁发 API Key（需会话） |
-| DELETE | `/api/auth/api-keys/{id}` | 吊销 API Key（软删除，需会话） |
-| ANY | `/api/controller/{*rest}` | 反向代理到 ZeroTier 控制器（会话或 Bearer 均可） |
+| GET | `/api/auth/capabilities` | 查询 L1–L4 能力目录与预设组合（需会话） |
+| GET/POST | `/api/auth/mcp-clients` | 列出 / 签发 MCP AK/SK 授权（含能力组合与 `allowedNetworks`，需会话） |
+| PUT/DELETE | `/api/auth/mcp-clients/{id}` | 修改能力·网络·TTL·名称 / 吊销 MCP 授权（需会话） |
+| POST | `/api/auth/mcp-clients/{id}/revoke-tokens` | 踢出该授权下的全部已签发令牌（需会话） |
+| POST | `/api/mcp/token` | AK/SK 或 `refresh_token` 换取令牌对（OAuth 风格，支持 JSON/Form/Basic） |
+| POST | `/api/mcp/refresh` | 使用 Refresh Token 轮换刷新令牌对 |
+| POST | `/api/mcp/revoke` | 吊销指定令牌（Refresh Token 联动吊销同族） |
+| POST | `/mcp` | MCP Streamable HTTP 入口（仅接受 `Bearer ztma_...`，共 25 个分级工具） |
+| GET/POST | `/api/auth/api-keys` | 列出 / 颁发分级 API Key（需会话） |
+| PUT/DELETE | `/api/auth/api-keys/{id}` | 修改能力·网络·名称 / 吊销 API Key（需会话） |
+| ANY | `/api/controller/{*rest}` | 反向代理到 ZeroTier 控制器与本机 API（按能力等级 + `allowedNetworks` 鉴权，禁 `/config`） |

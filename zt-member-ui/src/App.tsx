@@ -1,61 +1,127 @@
-import { useMemo, useState, useEffect } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Member,
-  AuthFilter,
-  SortKey,
-  Network,
-  memberGroup,
-  sortMembers,
-  nextFreeIp,
-  isValidIp,
-  ipInUse,
-  ipInPool,
-  countByNetwork,
-  newNetworkDraft,
-  fetchNetworks,
-  fetchMembers,
-  fetchPeers,
-  withPeerStatus,
-  fetchControllerStatus,
   ControllerStatus,
+  Member,
+  MemberPatch,
+  Network,
+  batchDeleteMembers,
+  batchSaveMembers,
+  copyText,
+  createNetworkApi,
+  deleteMemberApi,
+  deleteNetworkApi,
+  fetchControllerStatus,
+  fetchMembers,
+  fetchNetworks,
+  fetchPeers,
   saveMember,
   saveNetwork,
-  createNetworkApi,
-  deleteNetworkApi,
-  deleteMemberApi,
+  withPeerStatus,
 } from './lib'
-import {
-  Segmented,
-  SortMenu,
-  MemberCard,
-  MemberTable,
-  MemberDetail,
-  Sidebar,
-  TabBar,
-  NetworkCard,
-  NetworkConfig,
-  Settings,
-  NetworkSwitcher,
-  LoginGate,
-  NetworkIdChip,
-} from './components'
 import type { AuthUser } from './passkey'
+import { LoginGate } from './components/LoginGate'
+import { MembersView } from './components/MembersView'
+import { NetworksView } from './components/NetworksView'
+import { NodeView } from './components/NodeView'
+import { SecurityView } from './components/SecurityView'
+import {
+  BrandLogo,
+  CopyIcon,
+  ThemeSelector,
+  ToastKind,
+  ToastMessage,
+  ToastStack,
+  parseApiError,
+} from './components/ui'
 
-type View = 'members' | 'networks' | 'settings'
+type View = 'members' | 'networks' | 'node' | 'security'
+
+const NAV_ITEMS: { id: View; title: string; icon: React.ReactNode }[] = [
+  {
+    id: 'members',
+    title: '成员终端',
+    icon: (
+      <svg
+        className="w-4 h-4 shrink-0"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+        <circle cx="9" cy="7" r="4" />
+        <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+        <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+      </svg>
+    ),
+  },
+  {
+    id: 'networks',
+    title: '网络配置',
+    icon: (
+      <svg
+        className="w-4 h-4 shrink-0"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="2" y="2" width="20" height="8" rx="2" />
+        <rect x="2" y="14" width="20" height="8" rx="2" />
+        <path d="M6 6h.01M6 18h.01" />
+      </svg>
+    ),
+  },
+  {
+    id: 'node',
+    title: '节点与观测',
+    icon: (
+      <svg
+        className="w-4 h-4 shrink-0"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+      </svg>
+    ),
+  },
+  {
+    id: 'security',
+    title: '授权与安全',
+    icon: (
+      <svg
+        className="w-4 h-4 shrink-0"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+        <path d="m9 12 2 2 4-4" />
+      </svg>
+    ),
+  },
+]
 
 export default function App() {
   const [networks, setNetworks] = useState<Network[]>([])
   const [membersByNetwork, setMembersByNetwork] = useState<Record<string, Member[]>>({})
-  const [currentNwid, setCurrentNwid] = useState<string>('')
+  const [currentNwid, setCurrentNwid] = useState('')
   const [view, setView] = useState<View>('members')
-  const [editingNetId, setEditingNetId] = useState<string | undefined>(undefined)
-  const [defaultAutoAssign, setDefaultAutoAssign] = useState(false)
-  const [search, setSearch] = useState('')
-
-  const [authFilter, setAuthFilter] = useState<AuthFilter>('auth')
-  const [sortKey, setSortKey] = useState<SortKey>('ip')
-  const [selectedId, setSelectedId] = useState<string | undefined>(undefined)
-  const [mobileOpen, setMobileOpen] = useState(false)
   const [authed, setAuthed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('zt_auth') === '1'
@@ -66,9 +132,27 @@ export default function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [controller, setController] = useState<ControllerStatus>({ address: '', apiVersion: 0, databaseReady: false })
+  const [controller, setController] = useState<ControllerStatus>({
+    address: '',
+    apiVersion: 0,
+    databaseReady: false,
+  })
+  const [toasts, setToasts] = useState<ToastMessage[]>([])
+  const toastIdRef = useRef(1)
 
-  // 会话由后端签发 HttpOnly cookie 管理；挂载时向后端确认登录态。
+  const addToast = useCallback((text: string, kind: ToastKind = 'info') => {
+    const id = toastIdRef.current++
+    setToasts((prev) => [...prev.slice(-3), { id, text, kind }])
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id))
+    }, 3200)
+  }, [])
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id))
+  }, [])
+
+  // Check session on mount
   useEffect(() => {
     fetch('api/auth/me', { credentials: 'include' })
       .then(async (r) => {
@@ -77,501 +161,477 @@ export default function App() {
           try {
             const d = await r.json()
             if (d?.user) setAuthUser(d.user as AuthUser)
-          } catch { /* ignore */ }
-          try { localStorage.setItem('zt_auth', '1') } catch { /* ignore */ }
+          } catch {
+            /* ignore */
+          }
+          try {
+            localStorage.setItem('zt_auth', '1')
+          } catch {
+            /* ignore */
+          }
         } else {
           setAuthed(false)
           setAuthUser(null)
-          try { localStorage.removeItem('zt_auth') } catch { /* ignore */ }
+          try {
+            localStorage.removeItem('zt_auth')
+          } catch {
+            /* ignore */
+          }
         }
       })
-      .catch(() => { /* 后端不可达：保持登出 */ })
+      .catch(() => {
+        /* backend unreachable */
+      })
   }, [])
 
-  // 登录态确立后拉取真实数据（网络 + 成员 + 对等节点状态）。
-  useEffect(() => {
-    if (authed) reloadNetworks()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authed])
-
-  // 自动轮询：新节点加入 / 上下线无需手动刷新即可呈现（尤其「未认证」分组）。
-  useEffect(() => {
-    if (!authed || !currentNwid) return
-    const t = setInterval(() => {
-      reloadMembers(currentNwid)
-    }, 15000)
-    return () => clearInterval(t)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authed, currentNwid])
-
-  async function reloadNetworks() {
+  const reloadNetworks = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const nets = await fetchNetworks()
-      const peers = await fetchPeers()
-      const ctlAddr = nets[0]?.id.slice(0, 10) || ''
+      const [nets, peers] = await Promise.all([fetchNetworks(), fetchPeers()])
+      let ctl: ControllerStatus = {
+        address: nets[0]?.id.slice(0, 10) || '',
+        apiVersion: 0,
+        databaseReady: false,
+      }
+      try {
+        ctl = await fetchControllerStatus(nets)
+      } catch {
+        /* non-fatal */
+      }
       const byNet: Record<string, Member[]> = {}
       await Promise.all(
         nets.map(async (n) => {
           const ms = await fetchMembers(n.id)
-          byNet[n.id] = withPeerStatus(ms, peers, ctlAddr)
+          byNet[n.id] = withPeerStatus(ms, peers, ctl.address)
         }),
       )
+      setController(ctl)
       setNetworks(nets)
       setMembersByNetwork(byNet)
-      setCurrentNwid((cur) => (nets.find((n) => n.id === cur) ? cur : nets[0]?.id ?? ''))
-      try {
-        setController(await fetchControllerStatus(nets))
-      } catch {
-        /* 控制器状态非关键，失败不影响列表 */
-      }
-    } catch (e: any) {
-      setError(String(e?.message || e))
+      setCurrentNwid((cur) => (nets.some((n) => n.id === cur) ? cur : nets[0]?.id ?? ''))
+    } catch (e) {
+      setError(parseApiError(e))
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
 
-  async function reloadMembers(nwid: string) {
-    try {
-      const [ms, peers] = await Promise.all([fetchMembers(nwid), fetchPeers()])
-      setMembersByNetwork((prev) => ({ ...prev, [nwid]: withPeerStatus(ms, peers, controller.address) }))
-    } catch (e: any) {
-      setError(String(e?.message || e))
-    }
-  }
+  const reloadMembers = useCallback(
+    async (nwid: string) => {
+      if (!nwid) return
+      try {
+        const [ms, peers] = await Promise.all([fetchMembers(nwid), fetchPeers()])
+        setMembersByNetwork((prev) => ({
+          ...prev,
+          [nwid]: withPeerStatus(ms, peers, controller.address || nwid.slice(0, 10)),
+        }))
+      } catch (e) {
+        setError(parseApiError(e))
+      }
+    },
+    [controller.address],
+  )
 
-  function onAuthenticated(user?: AuthUser) {
+  useEffect(() => {
+    if (authed) reloadNetworks()
+  }, [authed, reloadNetworks])
+
+  // Auto-poll active network members every 15s
+  useEffect(() => {
+    if (!authed || !currentNwid) return
+    const timer = window.setInterval(() => {
+      reloadMembers(currentNwid)
+    }, 15000)
+    return () => window.clearInterval(timer)
+  }, [authed, currentNwid, reloadMembers])
+
+  const onAuthenticated = (user?: AuthUser) => {
     if (user) setAuthUser(user)
-    try { localStorage.setItem('zt_auth', '1') } catch { /* ignore */ }
+    try {
+      localStorage.setItem('zt_auth', '1')
+    } catch {
+      /* ignore */
+    }
     setAuthed(true)
   }
 
-  async function logout() {
+  const logout = async () => {
     try {
       await fetch('api/auth/logout', { method: 'POST', credentials: 'include' })
-    } catch { /* ignore */ }
-    try { localStorage.removeItem('zt_auth') } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
+    try {
+      localStorage.removeItem('zt_auth')
+    } catch {
+      /* ignore */
+    }
     setAuthUser(null)
     setAuthed(false)
   }
 
-  const currentNetwork = networks.find((n) => n.id === currentNwid)
-  const members = membersByNetwork[currentNwid] || []
-
-  const selected = members.find((m) => m.id === selectedId)
-  const editingNet = networks.find((n) => n.id === editingNetId)
-
-  const visible = useMemo(() => {
-    const base = members.filter((m) => (authFilter === 'unauth' ? !m.authorized : m.authorized))
-    const q = search.trim().toLowerCase()
-    if (!q) return base
-    return base.filter(
-      (m) =>
-        m.name.toLowerCase().includes(q) ||
-        m.id.toLowerCase().includes(q) ||
-        (m.version || '').toLowerCase().includes(q),
-    )
-  }, [members, authFilter, search])
-  const pending = useMemo(
-    () => sortMembers(visible.filter((m) => memberGroup(m) === 'pending'), sortKey),
-    [visible, sortKey],
-  )
-  const assigned = useMemo(
-    () => sortMembers(visible.filter((m) => memberGroup(m) === 'assigned'), sortKey),
-    [visible, sortKey],
-  )
-  const unauthList = useMemo(() => sortMembers(visible, sortKey), [visible])
-
-  function updateMembers(fn: (ms: Member[]) => Member[]) {
-    setMembersByNetwork((prev) => ({ ...prev, [currentNwid]: fn(prev[currentNwid] || []) }))
-  }
-
-  function select(m: Member) {
-    setSelectedId(m.id)
-    setMobileOpen(true)
-  }
-
-  async function toggleAuth(id: string) {
-    const m = members.find((x) => x.id === id)
-    if (!m || !currentNwid) return
+  const handleSaveMember = async (
+    id: string,
+    patch: MemberPatch,
+    successMsg?: string,
+  ): Promise<boolean> => {
+    if (!currentNwid) return false
     try {
-      await saveMember(currentNwid, id, { authorized: !m.authorized })
+      await saveMember(currentNwid, id, patch)
       await reloadMembers(currentNwid)
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-  async function toggleBridge(id: string) {
-    const m = members.find((x) => x.id === id)
-    if (!m || !currentNwid) return
-    try {
-      await saveMember(currentNwid, id, { bridge: !m.bridge })
-      await reloadMembers(currentNwid)
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-  async function assignManual(id: string, ip: string) {
-    if (!currentNwid) return
-    try {
-      await saveMember(currentNwid, id, { ipAssignments: [ip] })
-      await reloadMembers(currentNwid)
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-  async function assignAuto(id: string) {
-    if (!currentNwid) return
-    try {
-      await saveMember(currentNwid, id, { ipAssignments: [nextFreeIp(members, currentNetwork)] })
-      await reloadMembers(currentNwid)
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-  async function clearIp(id: string) {
-    if (!currentNwid) return
-    try {
-      await saveMember(currentNwid, id, { ipAssignments: [] })
-      await reloadMembers(currentNwid)
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-  async function rename(id: string, name: string) {
-    if (!currentNwid) return
-    try {
-      await saveMember(currentNwid, id, { name })
-      await reloadMembers(currentNwid)
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-  function validateIpFor(id: string, ip: string): string | null {
-    if (!isValidIp(ip)) return 'IP 格式不正确'
-    if (ipInUse(ip, members, id)) return '该 IP 已被占用'
-    if (!ipInPool(ip, currentNetwork)) return '不在本网络 IP 池范围内'
-    return null
-  }
-  // autoAssign 映射到控制器 noAutoAssignIps，落盘。
-  async function toggleMemberAuto(id: string) {
-    const m = members.find((x) => x.id === id)
-    if (!m || !currentNwid) return
-    try {
-      await saveMember(currentNwid, id, { autoAssign: !m.autoAssign })
-      await reloadMembers(currentNwid)
-    } catch (e: any) {
-      setError(String(e?.message || e))
+      if (successMsg) addToast(successMsg, 'success')
+      return true
+    } catch (e) {
+      addToast(`操作失败：${parseApiError(e)}`, 'error')
+      return false
     }
   }
 
-  async function remove(id: string) {
-    if (!currentNwid) return
-    const ok = typeof window !== 'undefined' ? window.confirm('确定移除该终端？此操作不可撤销。') : true
-    if (!ok) return
+  const handleDeleteMember = async (id: string): Promise<boolean> => {
+    if (!currentNwid) return false
     try {
       await deleteMemberApi(currentNwid, id)
-      if (selectedId === id) {
-        setSelectedId(undefined)
-        setMobileOpen(false)
-      }
       await reloadMembers(currentNwid)
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-
-  // ---- Network ops ----
-  async function patchNetwork(id: string, updater: (n: Network) => Network) {
-    const net = networks.find((n) => n.id === id)
-    if (!net) return
-    try {
-      await saveNetwork(id, updater(net))
-      await reloadNetworks()
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-  async function deleteNetwork(id: string) {
-    const name = networks.find((n) => n.id === id)?.name ?? ''
-    const ok = typeof window !== 'undefined' ? window.confirm(`确定删除网络「${name}」？此操作不可撤销。`) : true
-    if (!ok) return
-    try {
-      await deleteNetworkApi(id)
-      setEditingNetId(undefined)
-      await reloadNetworks()
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-  async function createNetwork() {
-    try {
-      const nwid = await createNetworkApi(newNetworkDraft())
-      await reloadNetworks()
-      if (nwid) {
-        setCurrentNwid(nwid)
-        setEditingNetId(nwid)
-      }
-    } catch (e: any) { setError(String(e?.message || e)) }
-  }
-
-  function onSelectNetwork(nwid: string) {
-    setCurrentNwid(nwid)
-    setView('members')
-    setSelectedId(undefined)
-    setMobileOpen(false)
-  }
-  function onView(v: View) {
-    if (v === 'settings') {
-      setView('settings')
-      return
+      addToast(`已移除成员 ${id}`, 'warning')
+      return true
+    } catch (e) {
+      addToast(`移除失败：${parseApiError(e)}`, 'error')
+      return false
     }
-    setView(v)
-    setSelectedId(undefined)
-    setMobileOpen(false)
   }
 
-  const isMembers = view === 'members'
-  const isNetworks = view === 'networks'
+  const handleBatchSave = async (ids: string[], patch: MemberPatch, msg: string) => {
+    if (!currentNwid) return
+    const res = await batchSaveMembers(currentNwid, ids, patch)
+    await reloadMembers(currentNwid)
+    if (res.failed.length > 0) {
+      addToast(`成功 ${res.succeeded.length} 项，失败 ${res.failed.length} 项`, 'warning')
+    } else {
+      addToast(msg, 'success')
+    }
+  }
 
-  if (!authed) return <LoginGate onAuthenticated={onAuthenticated} />
+  const handleBatchDelete = async (ids: string[]) => {
+    if (!currentNwid) return
+    const res = await batchDeleteMembers(currentNwid, ids)
+    await reloadMembers(currentNwid)
+    if (res.failed.length > 0) {
+      addToast(`已移除 ${res.succeeded.length} 项，失败 ${res.failed.length} 项`, 'warning')
+    } else {
+      addToast(`已移除 ${res.succeeded.length} 台成员`, 'warning')
+    }
+  }
+
+  const handleCreateNetwork = async (draft: Network): Promise<string | null> => {
+    try {
+      const nwid = await createNetworkApi(draft)
+      await reloadNetworks()
+      if (nwid) setCurrentNwid(nwid)
+      addToast(`已创建网络「${draft.name}」`, 'success')
+      return nwid
+    } catch (e) {
+      addToast(`创建网络失败：${parseApiError(e)}`, 'error')
+      return null
+    }
+  }
+
+  const handleSaveNetwork = async (
+    nwid: string,
+    next: Network,
+    opts?: { includeRules?: boolean },
+  ): Promise<boolean> => {
+    try {
+      await saveNetwork(nwid, next, opts)
+      await reloadNetworks()
+      addToast(`已保存网络「${next.name || nwid}」配置`, 'success')
+      return true
+    } catch (e) {
+      addToast(`保存网络失败：${parseApiError(e)}`, 'error')
+      return false
+    }
+  }
+
+  const handleDeleteNetwork = async (nwid: string): Promise<boolean> => {
+    try {
+      await deleteNetworkApi(nwid)
+      await reloadNetworks()
+      addToast(`已删除网络 ${nwid}`, 'warning')
+      return true
+    } catch (e) {
+      addToast(`删除网络失败：${parseApiError(e)}`, 'error')
+      return false
+    }
+  }
+
+  const pendingTotal = useMemo(
+    () =>
+      Object.values(membersByNetwork)
+        .flat()
+        .filter((m) => !m.authorized).length,
+    [membersByNetwork],
+  )
+
+  const currentNetwork = networks.find((n) => n.id === currentNwid)
+  const currentMembers = membersByNetwork[currentNwid] || []
+  const currentNav = NAV_ITEMS.find((i) => i.id === view)
+  const adminLabel = authUser?.displayName || authUser?.name || '管理员'
+  const adminInitials = adminLabel.slice(0, 2).toUpperCase()
+
+  if (!authed) {
+    return (
+      <>
+        <LoginGate onAuthenticated={onAuthenticated} />
+        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      </>
+    )
+  }
+
+  const renderNavBtn = (item: (typeof NAV_ITEMS)[number], compact: boolean) => {
+    const active = view === item.id
+    return (
+      <button
+        key={item.id}
+        type="button"
+        aria-current={active ? 'page' : undefined}
+        onClick={() => {
+          setView(item.id)
+          window.scrollTo({ top: 0, behavior: 'smooth' })
+        }}
+        className={`nav-btn ${compact ? 'px-3 py-1.5 shrink-0' : 'w-full px-3 py-2'} rounded-lg border text-xs font-medium flex items-center gap-2 transition-colors`}
+      >
+        {item.icon}
+        <span>{item.title}</span>
+        {item.id === 'members' && pendingTotal > 0 && (
+          <span
+            className={`${compact ? '' : 'ml-auto'} px-1.5 py-0.5 rounded-full text-xs font-mono tabular-nums badge-warning`}
+          >
+            {pendingTotal}
+          </span>
+        )}
+      </button>
+    )
+  }
 
   return (
-    <div className="min-h-screen app-bg flex flex-col md:flex-row">
-      <Sidebar
-        networks={networks}
-        currentNwid={currentNwid}
-        onSelect={onSelectNetwork}
-        onManage={() => onView('networks')}
-        controllerAddress={controller.address}
-        apiVersion={controller.apiVersion}
-        databaseReady={controller.databaseReady}
-      />
-
-      <main className="flex-1 flex flex-col min-w-0">
-        {error && (
-          <div className="px-4 pt-3">
-            <div className="rounded-lg bg-red-50 border border-red-200 text-red-600 text-[13px] px-3 py-2">
-              加载失败：{error}
+    <div className="min-h-screen flex flex-col lg:flex-row bg-[var(--background)] text-[var(--foreground)]">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 shrink-0 bg-[var(--sidebar)] border-r border-[var(--border)] sticky top-0 h-screen">
+        <div className="p-4 border-b border-[var(--border)]">
+          <div className="flex items-center gap-2.5">
+            <div
+              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+              style={{
+                background: 'color-mix(in srgb, var(--primary) 14%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--primary) 28%, transparent)',
+                color: 'var(--primary)',
+              }}
+            >
+              <BrandLogo className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="font-semibold text-sm tracking-tight truncate">ZT Console</div>
+              <div className="text-xs text-[var(--muted-foreground)] truncate">
+                {authUser?.rpId || 'ZeroTier 控制器'}
+              </div>
             </div>
           </div>
-        )}
-        {isNetworks ? (
-          <div className="px-4 pt-3 pb-24 lg:pb-4">
-            <div className="flex items-center justify-between mb-3">
-              <h1 className="text-2xl font-semibold text-black">网络</h1>
-              <button
-                onClick={createNetwork}
-                className="px-3 py-1.5 rounded-lg bg-sysblue text-white text-[14px] font-medium"
-              >
-                新建网络
-              </button>
+
+          <div className="mt-3 p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)] flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{
+                  background: controller.databaseReady
+                    ? 'var(--success)'
+                    : 'var(--warning)',
+                }}
+              />
+              <span className="font-mono tabular-nums truncate">
+                {controller.address || '连接中'}
+              </span>
             </div>
-            {loading && networks.length === 0 ? (
-              <div className="text-sysgray text-[14px] py-8 text-center">加载中…</div>
-            ) : networks.length === 0 ? (
-              <div className="text-sysgray text-[14px] py-8 text-center">还没有网络，点击右上角新建。</div>
-            ) : (
-              <div className="space-y-2">
-                {networks.map((n) => (
-                  <NetworkCard
-                    key={n.id}
-                    net={n}
-                    count={countByNetwork(n, membersByNetwork[n.id] || [])}
-                    onOpen={() => setEditingNetId(n.id)}
-                    onDelete={() => deleteNetwork(n.id)}
-                    onManageMembers={() => onSelectNetwork(n.id)}
-                  />
-                ))}
-              </div>
-            )}
-          </div>
-        ) : (
-          <>
-            <div className="sticky top-0 z-10 glass px-4 pt-3 pb-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <h1 className="text-2xl font-semibold text-black flex-shrink-0">成员</h1>
-                    {isMembers && (
-                      <NetworkSwitcher
-                        networks={networks}
-                        currentNwid={currentNwid}
-                        onSelect={(id) => onSelectNetwork(id)}
-                      />
-                    )}
-                    {currentNetwork && <NetworkIdChip nwid={currentNetwork.id} />}
-                  </div>
-                <div className="flex items-center gap-1.5 h-8 px-2.5 rounded-full bg-grouped text-sysgray min-w-0 max-w-[40vw] lg:max-w-[220px]">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="flex-shrink-0">
-                    <circle cx="11" cy="11" r="7" />
-                    <line x1="16.5" y1="16.5" x2="21" y2="21" />
-                  </svg>
-                  <input
-                    type="text"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="搜索"
-                    className="bg-transparent outline-none text-[13px] text-black w-14 lg:w-32 placeholder:text-sysgray min-w-0"
-                  />
-                  {search && (
-                    <button
-                      onClick={() => setSearch('')}
-                      className="text-sysgray text-[12px] leading-none flex-shrink-0"
-                      aria-label="清除搜索"
-                    >
-                      ✕
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className="mt-3">
-                <Segmented value={authFilter} onChange={setAuthFilter} />
-              </div>
-              <div className="mt-2 flex items-center justify-between">
-                <SortMenu value={sortKey} onChange={setSortKey} />
-                <span className="text-[13px] text-sysgray">{visible.length} 台</span>
-              </div>
-            </div>
-
-            <div className="flex-1 px-4 pb-24 lg:pb-4">
-              {loading && members.length === 0 ? (
-                <div className="text-sysgray text-[14px] py-8 text-center">加载中…</div>
-              ) : (
-                <>
-                  {/* Card list (phone + iPad) */}
-                  <div className="lg:hidden space-y-4">
-                    {authFilter === 'auth' ? (
-                      <>
-                        {pending.length > 0 && (
-                          <Section title="待分配 IP">
-                            {pending.map((m) => (
-                              <MemberCard key={m.id} m={m} selected={m.id === selectedId} onClick={() => select(m)} controllerAddress={controller.address} />
-                            ))}
-                          </Section>
-                        )}
-                        <Section title="已分配 IP">
-                          {assigned.length === 0 ? (
-                            <div className="text-sysgray text-[13px] py-3 px-1">暂无已分配 IP 的终端</div>
-                          ) : (
-                            assigned.map((m) => (
-                              <MemberCard key={m.id} m={m} selected={m.id === selectedId} onClick={() => select(m)} controllerAddress={controller.address} />
-                            ))
-                          )}
-                        </Section>
-                      </>
-                    ) : (
-                      <Section title="未认证终端">
-                        {unauthList.length === 0 ? (
-                          <div className="text-sysgray text-[13px] py-3 px-1">当前没有待认证的终端</div>
-                        ) : (
-                          unauthList.map((m) => (
-                            <MemberCard key={m.id} m={m} selected={m.id === selectedId} onClick={() => select(m)} controllerAddress={controller.address} />
-                          ))
-                        )}
-                      </Section>
-                    )}
-                  </div>
-
-                  {/* Table (macOS web) */}
-                  <div className="hidden lg:block">
-                    <MemberTable
-                      members={authFilter === 'auth' ? [...pending, ...assigned] : unauthList}
-                      groupLabels={authFilter === 'auth' && pending.length > 0 && assigned.length > 0}
-                      emptyText={authFilter === 'unauth' ? '当前没有待认证的终端' : '该网络下还没有已认证的终端'}
-                      selectedId={selectedId}
-                      onSelect={select}
-                      sortKey={sortKey}
-                      onSortIp={() => setSortKey('ip')}
-                      controllerAddress={controller.address}
-                    />
-                  </div>
-                </>
-              )}
-            </div>
-          </>
-        )}
-      </main>
-
-      {/* Detail / Inspector (iPad + macOS), only in members view */}
-      {isMembers && currentNetwork && (
-        <aside className="hidden md:flex flex-col w-[320px] lg:w-[260px] flex-shrink-0 border-l border-separator glass p-4 md:pb-24 lg:pb-4 overflow-y-auto">
-          {selected ? (
-            <MemberDetail
-              m={selected}
-              onToggleAuth={() => toggleAuth(selected.id)}
-              onToggleBridge={() => toggleBridge(selected.id)}
-              onDelete={() => remove(selected.id)}
-              onRename={(name) => rename(selected.id, name)}
-              autoAssign={selected.autoAssign}
-              onToggleAuto={() => toggleMemberAuto(selected.id)}
-              networkAutoOff={currentNetwork?.v4AssignMode === 'none'}
-              suggestedIp={nextFreeIp(members, currentNetwork)}
-              validateIp={(ip) => validateIpFor(selected.id, ip)}
-              onAssignIp={(ip) => assignManual(selected.id, ip)}
-              onAutoAssign={() => assignAuto(selected.id)}
-              onClearIp={() => clearIp(selected.id)}
-              network={currentNetwork}
-            />
-          ) : (
-            <div className="text-sysgray text-[13px] m-auto text-center">选择一台终端查看详情</div>
-          )}
-        </aside>
-      )}
-
-      <TabBar view={view} onView={onView} />
-
-      {/* Network config modal */}
-      {editingNet && (
-        <NetworkConfig
-          net={editingNet}
-          onUpdate={(updater) => patchNetwork(editingNet.id, updater)}
-          onDelete={() => deleteNetwork(editingNet.id)}
-          onClose={() => setEditingNetId(undefined)}
-        />
-      )}
-
-      {/* Settings modal */}
-      {view === 'settings' && (
-        <Settings
-          defaultAutoAssign={defaultAutoAssign}
-          onToggleDefaultAuto={() => setDefaultAutoAssign((v) => !v)}
-          onLogout={logout}
-          onClose={() => setView('members')}
-          controllerAddress={controller.address}
-          apiVersion={controller.apiVersion}
-          authUser={authUser}
-          onUserUpdated={(u) => setAuthUser((prev) => ({ ...(prev ?? u), ...u }))}
-        />
-      )}
-
-      {/* Phone detail sheet */}
-      {isMembers && mobileOpen && selected && currentNetwork && (
-        <div
-          className="md:hidden fixed inset-0 z-20 flex items-end bg-black/30"
-          onClick={() => setMobileOpen(false)}
-        >
-          <div
-            className="w-full glass-strong rounded-t-2xl p-4 max-h-[85vh] overflow-auto"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex justify-between items-center mb-2">
-              <span className="text-[13px] text-sysgray">终端详情</span>
-              <button onClick={() => setMobileOpen(false)} className="text-sysblue text-[15px]">
-                完成
-              </button>
-            </div>
-            <MemberDetail
-              m={selected}
-              onToggleAuth={() => toggleAuth(selected.id)}
-              onToggleBridge={() => toggleBridge(selected.id)}
-              onDelete={() => remove(selected.id)}
-              onRename={(name) => rename(selected.id, name)}
-              autoAssign={selected.autoAssign}
-              onToggleAuto={() => toggleMemberAuto(selected.id)}
-              networkAutoOff={currentNetwork?.v4AssignMode === 'none'}
-              suggestedIp={nextFreeIp(members, currentNetwork)}
-              validateIp={(ip) => validateIpFor(selected.id, ip)}
-              onAssignIp={(ip) => assignManual(selected.id, ip)}
-              onAutoAssign={() => assignAuto(selected.id)}
-              onClearIp={() => clearIp(selected.id)}
-              network={currentNetwork}
-            />
+            <span className="text-[var(--muted-foreground)] font-mono shrink-0">
+              {controller.nodeVersion
+                ? `v${controller.nodeVersion}`
+                : controller.apiVersion
+                  ? `API v${controller.apiVersion}`
+                  : '—'}
+            </span>
           </div>
         </div>
-      )}
-    </div>
-  )
-}
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <div>
-      <div className="text-[13px] text-sysgray font-medium px-1 mb-1.5">{title}</div>
-      <div className="space-y-2">{children}</div>
+        <nav aria-label="主导航" className="flex-1 p-3 space-y-1 overflow-y-auto">
+          {NAV_ITEMS.map((item) => renderNavBtn(item, false))}
+        </nav>
+
+        <div className="p-3 border-t border-[var(--border)] space-y-2.5">
+          <ThemeSelector />
+          <div className="px-2.5 py-2 rounded-lg bg-[var(--card)] border border-[var(--border)] flex items-center gap-2.5">
+            <div
+              className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-semibold shrink-0"
+              style={{
+                background: 'color-mix(in srgb, var(--primary) 16%, transparent)',
+                color: 'var(--primary)',
+              }}
+            >
+              {adminInitials}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium truncate">{adminLabel}</div>
+              <div className="text-xs text-[var(--muted-foreground)] truncate">
+                Passkey 已验证会话
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={logout}
+              className="text-xs text-[var(--muted-foreground)] hover:text-[var(--error)] shrink-0"
+              title="退出登录"
+            >
+              退出
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Column */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Sticky Top Header */}
+        <header className="sticky top-0 z-20 bg-[var(--card)] border-b border-[var(--border)]">
+          <div className="px-4 lg:px-6 h-14 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className="lg:hidden w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
+                style={{
+                  background: 'color-mix(in srgb, var(--primary) 14%, transparent)',
+                  color: 'var(--primary)',
+                }}
+              >
+                <BrandLogo className="w-4 h-4" />
+              </div>
+              <h1 className="text-base font-semibold tracking-tight truncate">
+                {currentNav?.title || 'ZT Console'}
+              </h1>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {networks.length > 0 && (
+                <>
+                  <label htmlFor="global-net-select" className="sr-only">
+                    切换当前网络
+                  </label>
+                  <select
+                    id="global-net-select"
+                    value={currentNwid}
+                    onChange={(e) => setCurrentNwid(e.target.value)}
+                    className="zt-input h-8 px-2.5 max-w-[150px] sm:max-w-[210px] truncate"
+                  >
+                    {networks.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.name || n.id}
+                      </option>
+                    ))}
+                  </select>
+                  {currentNetwork && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyText(currentNetwork.id)
+                        addToast(
+                          ok ? `已复制 NWID：${currentNetwork.id}` : '复制失败',
+                          ok ? 'success' : 'error',
+                        )
+                      }}
+                      title="复制当前网络 ID"
+                      className="hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-mono tabular-nums border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] transition-colors"
+                    >
+                      <span>{currentNetwork.id}</span>
+                      <CopyIcon className="w-3.5 h-3.5 text-[var(--muted-foreground)]" />
+                    </button>
+                  )}
+                </>
+              )}
+              <div className="lg:hidden">
+                <ThemeSelector compact />
+              </div>
+            </div>
+          </div>
+
+          {/* Mobile / Tablet Scrollable Nav */}
+          <nav
+            aria-label="移动端主导航"
+            className="lg:hidden px-3 py-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar whitespace-nowrap border-t border-[var(--card-border)]"
+          >
+            {NAV_ITEMS.map((item) => renderNavBtn(item, true))}
+          </nav>
+        </header>
+
+        {/* Main Workspace */}
+        <main className="flex-1 p-4 lg:p-6 min-w-0 space-y-4">
+          {error && (
+            <div
+              role="alert"
+              className="badge-error rounded-xl px-3.5 py-2.5 text-xs flex items-center justify-between gap-3"
+            >
+              <span>加载失败：{error}</span>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="hover:underline shrink-0"
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
+          {view === 'members' && (
+            <MembersView
+              network={currentNetwork}
+              members={currentMembers}
+              controllerAddress={controller.address || currentNwid.slice(0, 10)}
+              loading={loading}
+              onRefresh={() => reloadMembers(currentNwid)}
+              onSaveMember={handleSaveMember}
+              onDeleteMember={handleDeleteMember}
+              onBatchSave={handleBatchSave}
+              onBatchDelete={handleBatchDelete}
+              onToast={addToast}
+            />
+          )}
+
+          {view === 'networks' && (
+            <NetworksView
+              networks={networks}
+              membersByNetwork={membersByNetwork}
+              loading={loading}
+              onSelectMembers={(nwid) => {
+                setCurrentNwid(nwid)
+                setView('members')
+              }}
+              onCreateNetwork={handleCreateNetwork}
+              onSaveNetwork={handleSaveNetwork}
+              onDeleteNetwork={handleDeleteNetwork}
+              onToast={addToast}
+            />
+          )}
+
+          {view === 'node' && <NodeView controller={controller} onToast={addToast} />}
+
+          {view === 'security' && (
+            <SecurityView
+              networks={networks}
+              controller={controller}
+              authUser={authUser}
+              onUserUpdated={(u) => setAuthUser((prev) => ({ ...(prev ?? u), ...u }))}
+              onLogout={logout}
+              onToast={addToast}
+            />
+          )}
+        </main>
+      </div>
+
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   )
 }

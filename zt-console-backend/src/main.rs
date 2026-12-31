@@ -1,4 +1,7 @@
 mod auth;
+mod capabilities;
+mod mcp;
+mod mcp_auth;
 mod proxy;
 mod static_files;
 mod webauthn;
@@ -10,7 +13,7 @@ use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{any, delete, get, post, put},
+    routing::{any, get, post, put},
     Json, Router,
 };
 use serde_json::json;
@@ -18,6 +21,8 @@ use serde_json::json;
 #[derive(Clone)]
 pub struct AppState {
     pub auth: Arc<auth::AuthState>,
+    pub mcp_auth: Arc<mcp_auth::McpAuthState>,
+    pub http_client: reqwest::Client,
     pub controller_url: String,
     pub controller_token: String,
     pub base_path: String,
@@ -129,8 +134,12 @@ async fn main() {
         if base_path.is_empty() { "/" } else { &base_path }
     );
     let auth = Arc::new(auth::AuthState::new(&data_dir, webauthn_cfg));
+    let mcp_auth = Arc::new(mcp_auth::McpAuthState::new(&data_dir));
+    let http_client = reqwest::Client::new();
     let state = AppState {
         auth,
+        mcp_auth,
+        http_client,
         controller_url,
         controller_token,
         base_path: base_path.clone(),
@@ -145,6 +154,15 @@ async fn main() {
     let inner = Router::new()
         .route("/", get(static_files::serve))
         .route("/{*path}", get(static_files::serve))
+        .route(
+            "/mcp",
+            post(mcp::mcp_post_handler)
+                .get(mcp::mcp_method_not_allowed)
+                .delete(mcp::mcp_method_not_allowed),
+        )
+        .route("/api/mcp/token", post(mcp::mcp_token_handler))
+        .route("/api/mcp/refresh", post(mcp::mcp_refresh_handler))
+        .route("/api/mcp/revoke", post(mcp::mcp_revoke_handler))
         .route("/api/auth/status", get(auth_status_handler))
         .route(
             "/api/auth/passkey/register/options",
@@ -170,11 +188,27 @@ async fn main() {
             "/api/auth/passkeys/{id}",
             put(rename_passkey_handler).delete(delete_passkey_handler),
         )
+        .route("/api/auth/capabilities", get(capabilities_handler))
+        .route(
+            "/api/auth/mcp-clients",
+            get(list_mcp_clients_handler).post(create_mcp_client_handler),
+        )
+        .route(
+            "/api/auth/mcp-clients/{id}",
+            put(update_mcp_client_handler).delete(revoke_mcp_client_handler),
+        )
+        .route(
+            "/api/auth/mcp-clients/{id}/revoke-tokens",
+            post(revoke_mcp_client_tokens_handler),
+        )
         .route(
             "/api/auth/api-keys",
             get(list_api_keys_handler).post(issue_api_key_handler),
         )
-        .route("/api/auth/api-keys/{id}", delete(revoke_api_key_handler))
+        .route(
+            "/api/auth/api-keys/{id}",
+            put(update_api_key_handler).delete(revoke_api_key_handler),
+        )
         .route("/api/controller", any(proxy::proxy_handler))
         .route("/api/controller/{*rest}", any(proxy::proxy_handler))
         .with_state(state.clone());
@@ -416,9 +450,34 @@ async fn delete_passkey_handler(
     }
 }
 
+async fn capabilities_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    match extract_token(&headers) {
+        Some(t) if st.auth.valid(&t) => Json(json!({
+            "capabilities": capabilities::capability_catalog(),
+            "presets": capabilities::capability_presets(),
+        }))
+        .into_response(),
+        _ => unauthorized(),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct ApiKeyCreateReq {
     name: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(rename = "allowedNetworks", default)]
+    allowed_networks: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ApiKeyUpdateReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(rename = "allowedNetworks", default)]
+    allowed_networks: Option<Vec<String>>,
 }
 
 async fn list_api_keys_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -446,20 +505,37 @@ async fn issue_api_key_handler(
         .session_info(&t)
         .map(|info| info.user.name)
         .unwrap_or_else(|| "admin".to_string());
-    match st.auth.issue_api_key(&req.name, &created_by) {
-        Some(k) => Json(json!({
-            "id": k.id,
-            "name": k.name,
-            "prefix": k.prefix,
-            "key": k.key,
-            "created_at": k.created_at,
-        }))
-        .into_response(),
-        None => {
-            let mut r = Json(json!({ "error": "failed to issue key" })).into_response();
-            *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            r
-        }
+    match st.auth.issue_api_key_with_scopes(
+        &req.name,
+        &req.scopes,
+        &req.allowed_networks,
+        &created_by,
+    ) {
+        Ok(k) => Json(k).into_response(),
+        Err(e) => auth_error_response(e),
+    }
+}
+
+async fn update_api_key_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ApiKeyUpdateReq>,
+) -> Response {
+    if !extract_token(&headers)
+        .map(|t| st.auth.valid(&t))
+        .unwrap_or(false)
+    {
+        return unauthorized();
+    }
+    match st.auth.update_api_key(
+        &id,
+        req.name.as_deref(),
+        req.scopes.as_deref(),
+        req.allowed_networks.as_deref(),
+    ) {
+        Ok(updated) => Json(updated).into_response(),
+        Err(e) => auth_error_response(e),
     }
 }
 
@@ -480,5 +556,138 @@ async fn revoke_api_key_handler(
             }
         }
         _ => unauthorized(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct McpClientCreateReq {
+    name: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(rename = "allowedNetworks", default)]
+    allowed_networks: Vec<String>,
+    #[serde(rename = "accessTtlSecs", default)]
+    access_ttl_secs: Option<u64>,
+    #[serde(rename = "refreshTtlSecs", default)]
+    refresh_ttl_secs: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct McpClientUpdateReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(rename = "allowedNetworks", default)]
+    allowed_networks: Option<Vec<String>>,
+    #[serde(rename = "accessTtlSecs", default)]
+    access_ttl_secs: Option<u64>,
+    #[serde(rename = "refreshTtlSecs", default)]
+    refresh_ttl_secs: Option<u64>,
+}
+
+async fn list_mcp_clients_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    match extract_token(&headers) {
+        Some(t) if st.auth.valid(&t) => {
+            let base = st.auth.status().access_url;
+            let base = base.trim_end_matches('/');
+            Json(json!({
+                "mcpUrl": format!("{base}/mcp"),
+                "tokenUrl": format!("{base}/api/mcp/token"),
+                "refreshUrl": format!("{base}/api/mcp/refresh"),
+                "revokeUrl": format!("{base}/api/mcp/revoke"),
+                "capabilities": capabilities::capability_catalog(),
+                "presets": capabilities::capability_presets(),
+                "clients": st.mcp_auth.list_clients(),
+            }))
+            .into_response()
+        }
+        _ => unauthorized(),
+    }
+}
+
+async fn create_mcp_client_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<McpClientCreateReq>,
+) -> Response {
+    let t = match extract_token(&headers) {
+        Some(t) if st.auth.valid(&t) => t,
+        _ => return unauthorized(),
+    };
+    let created_by = st
+        .auth
+        .session_info(&t)
+        .map(|info| info.user.name)
+        .unwrap_or_else(|| "admin".to_string());
+    match st.mcp_auth.create_client(
+        &req.name,
+        &req.scopes,
+        &req.allowed_networks,
+        req.access_ttl_secs,
+        req.refresh_ttl_secs,
+        &created_by,
+    ) {
+        Ok(created) => Json(created).into_response(),
+        Err(e) => auth_error_response(e),
+    }
+}
+
+async fn update_mcp_client_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<McpClientUpdateReq>,
+) -> Response {
+    if !extract_token(&headers)
+        .map(|t| st.auth.valid(&t))
+        .unwrap_or(false)
+    {
+        return unauthorized();
+    }
+    match st.mcp_auth.update_client(
+        &id,
+        req.name.as_deref(),
+        req.scopes.as_deref(),
+        req.allowed_networks.as_deref(),
+        req.access_ttl_secs,
+        req.refresh_ttl_secs,
+    ) {
+        Ok(updated) => Json(updated).into_response(),
+        Err(e) => auth_error_response(e),
+    }
+}
+
+async fn revoke_mcp_client_tokens_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !extract_token(&headers)
+        .map(|t| st.auth.valid(&t))
+        .unwrap_or(false)
+    {
+        return unauthorized();
+    }
+    match st.mcp_auth.revoke_client_tokens(&id) {
+        Ok(revoked) => Json(json!({ "ok": true, "revoked": revoked })).into_response(),
+        Err(e) => auth_error_response(e),
+    }
+}
+
+async fn revoke_mcp_client_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !extract_token(&headers)
+        .map(|t| st.auth.valid(&t))
+        .unwrap_or(false)
+    {
+        return unauthorized();
+    }
+    match st.mcp_auth.revoke_client(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => auth_error_response(e),
     }
 }

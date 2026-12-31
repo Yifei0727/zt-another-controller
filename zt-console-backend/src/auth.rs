@@ -243,6 +243,10 @@ struct ApiKey {
     prefix: String,
     /// 随机 token 的 sha256 hex（随机密钥用 sha256 即可，无需 KDF）。
     hash: String,
+    #[serde(default = "crate::capabilities::default_legacy_api_key_scopes")]
+    scopes: Vec<String>,
+    #[serde(default)]
+    allowed_networks: Vec<String>,
     #[serde(default = "default_active")]
     status: String,
     created_at: u64,
@@ -254,11 +258,38 @@ struct ApiKey {
     last_used_at: Option<u64>,
 }
 
+impl ApiKey {
+    fn to_public(&self) -> ApiKeyPublic {
+        let level = crate::capabilities::highest_level(&self.scopes).to_string();
+        let preset = crate::capabilities::matched_preset(&self.scopes).map(|s| s.to_string());
+        ApiKeyPublic {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            prefix: self.prefix.clone(),
+            scopes: self.scopes.clone(),
+            level,
+            preset,
+            allowed_networks: self.allowed_networks.clone(),
+            status: self.status.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            created_by: self.created_by.clone(),
+            last_used_at: self.last_used_at,
+            active: self.status == "active",
+        }
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct ApiKeyPublic {
     pub id: String,
     pub name: String,
     pub prefix: String,
+    pub scopes: Vec<String>,
+    pub level: String,
+    pub preset: Option<String>,
+    #[serde(rename = "allowedNetworks")]
+    pub allowed_networks: Vec<String>,
     pub status: String,
     pub created_at: u64,
     pub expires_at: Option<u64>,
@@ -274,7 +305,21 @@ pub struct ApiKeyIssued {
     pub prefix: String,
     /// 明文 key —— 仅在创建时返回一次。
     pub key: String,
+    pub scopes: Vec<String>,
+    pub level: String,
+    pub preset: Option<String>,
+    #[serde(rename = "allowedNetworks")]
+    pub allowed_networks: Vec<String>,
     pub created_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthPrincipal {
+    Session,
+    ApiKey {
+        scopes: Vec<String>,
+        allowed_networks: Vec<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -499,7 +544,16 @@ impl AuthState {
         };
 
         let keys_path = dir.join("apikeys.json");
-        let keys = read_keys(&keys_path).unwrap_or_default();
+        let mut keys = read_keys(&keys_path).unwrap_or_default();
+        for k in &mut keys {
+            k.scopes = crate::capabilities::normalize_scopes_lossy(&k.scopes);
+            k.allowed_networks = k
+                .allowed_networks
+                .iter()
+                .map(|n| n.trim().to_ascii_lowercase())
+                .filter(|n| crate::capabilities::is_valid_nwid(n))
+                .collect();
+        }
 
         Self {
             config,
@@ -949,24 +1003,44 @@ impl AuthState {
         })
     }
 
-    /// 仅代理（/api/controller/*）用：会话或 API key 均可。
-    pub fn authenticate(&self, token: &str) -> bool {
+    /// 仅代理（/api/controller/*）用：返回调用方身份（会话或携带能力范围的 API key）。
+    pub fn authenticate_principal(&self, token: &str) -> Option<AuthPrincipal> {
         if self.valid(token) {
-            return true;
+            return Some(AuthPrincipal::Session);
         }
         let hash = sha256_hex(token);
         let mut ks = self.keys.lock().unwrap();
         if let Some(k) = ks.iter_mut().find(|k| k.status == "active" && k.hash == hash) {
             k.last_used_at = Some(now_secs());
+            let scopes = k.scopes.clone();
+            let allowed_networks = k.allowed_networks.clone();
             let _ = self.save_keys(&ks);
-            true
+            Some(AuthPrincipal::ApiKey {
+                scopes,
+                allowed_networks,
+            })
         } else {
-            false
+            None
         }
     }
 
-    /// 颁发 API key。created_by 取当前会话管理员名或密钥名。
-    pub fn issue_api_key(&self, name: &str, created_by: &str) -> Option<ApiKeyIssued> {
+    /// 仅代理（/api/controller/*）用：会话或 API key 均可。
+    #[cfg(test)]
+    pub fn authenticate(&self, token: &str) -> bool {
+        self.authenticate_principal(token).is_some()
+    }
+
+    /// 按能力等级与可选网络白名单颁发 API key。
+    pub fn issue_api_key_with_scopes(
+        &self,
+        name: &str,
+        scopes: &[String],
+        allowed_networks: &[String],
+        created_by: &str,
+    ) -> Result<ApiKeyIssued, AuthError> {
+        let norm_scopes = crate::capabilities::normalize_scopes(scopes, true)?;
+        let norm_nets = crate::capabilities::normalize_allowed_networks(allowed_networks)?;
+
         let mut rng = rand::thread_rng();
         let raw: String = (0..32).map(|_| format!("{:02x}", rng.gen::<u8>())).collect();
         let key = format!("ztk_{raw}");
@@ -978,11 +1052,15 @@ impl AuthState {
             name.trim().to_string()
         };
         let created = now_secs();
+        let level = crate::capabilities::highest_level(&norm_scopes).to_string();
+        let preset = crate::capabilities::matched_preset(&norm_scopes).map(|s| s.to_string());
         let api_key = ApiKey {
             id: id.clone(),
             name: name.clone(),
             prefix: prefix.clone(),
             hash: sha256_hex(&key),
+            scopes: norm_scopes.clone(),
+            allowed_networks: norm_nets.clone(),
             status: "active".to_string(),
             created_at: created,
             expires_at: None,
@@ -991,14 +1069,65 @@ impl AuthState {
         };
         let mut ks = self.keys.lock().unwrap();
         ks.push(api_key);
-        let _ = self.save_keys(&ks);
-        Some(ApiKeyIssued {
+        if let Err(e) = self.save_keys(&ks) {
+            ks.pop();
+            return Err(AuthError::Internal(format!("保存 API 密钥失败: {e}")));
+        }
+        Ok(ApiKeyIssued {
             id,
             name,
             prefix,
             key,
+            scopes: norm_scopes,
+            level,
+            preset,
+            allowed_networks: norm_nets,
             created_at: created,
         })
+    }
+
+    /// 颁发 API key（默认 L4 全能力，兼容既有调用与测试）。
+    #[cfg(test)]
+    pub fn issue_api_key(&self, name: &str, created_by: &str) -> Option<ApiKeyIssued> {
+        let scopes = crate::capabilities::default_legacy_api_key_scopes();
+        self.issue_api_key_with_scopes(name, &scopes, &[], created_by)
+            .ok()
+    }
+
+    /// 更新已启用 API key 的名称、能力范围或允许网络范围。
+    pub fn update_api_key(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        scopes: Option<&[String]>,
+        allowed_networks: Option<&[String]>,
+    ) -> Result<ApiKeyPublic, AuthError> {
+        let mut ks = self.keys.lock().unwrap();
+        let idx = ks
+            .iter()
+            .position(|k| k.id == id && k.status == "active")
+            .ok_or_else(|| AuthError::CredentialNotFound("API 密钥不存在或已吊销".into()))?;
+
+        let new_scopes = match scopes {
+            Some(s) => crate::capabilities::normalize_scopes(s, false)?,
+            None => ks[idx].scopes.clone(),
+        };
+        let new_nets = match allowed_networks {
+            Some(n) => crate::capabilities::normalize_allowed_networks(n)?,
+            None => ks[idx].allowed_networks.clone(),
+        };
+
+        let old = ks[idx].clone();
+        if let Some(n) = name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            ks[idx].name = n.to_string();
+        }
+        ks[idx].scopes = new_scopes;
+        ks[idx].allowed_networks = new_nets;
+        if let Err(e) = self.save_keys(&ks) {
+            ks[idx] = old;
+            return Err(AuthError::Internal(format!("保存 API 密钥失败: {e}")));
+        }
+        Ok(ks[idx].to_public())
     }
 
     /// 列出所有 key（含已禁用，供 UI 显示状态）。
@@ -1007,17 +1136,7 @@ impl AuthState {
             .lock()
             .unwrap()
             .iter()
-            .map(|k| ApiKeyPublic {
-                id: k.id.clone(),
-                name: k.name.clone(),
-                prefix: k.prefix.clone(),
-                status: k.status.clone(),
-                created_at: k.created_at,
-                expires_at: k.expires_at,
-                created_by: k.created_by.clone(),
-                last_used_at: k.last_used_at,
-                active: k.status == "active",
-            })
+            .map(ApiKey::to_public)
             .collect()
     }
 

@@ -101,7 +101,8 @@
 - 弹窗支持滚动（`max-h-[90vh] overflow-auto`）。
 - 顶部信息行：当前管理员（可内联修改显示名，调 `PUT api/auth/user` 并触发 `signalCurrentUserDetails`）、当前密钥名称、Passkey 域名（`rpId`）、控制器地址、版本、默认自动分配 IP 开关。
 - **通行密钥管理（`PasskeyManager`）**：列出全部有效密钥（图标基于 AAGUID 离线映射、同步/本机硬件密钥徽标、添加时间、最近使用时间），支持添加新 Passkey（兼容平台生物识别与 YubiKey）、重命名、删除（禁止删除最后一把密钥），并在加载与删除后调用 `signalAllAcceptedCredentials` 同步浏览器凭据库。
-- **API 密钥管理（`ApiKeyManager`）**：供外部程序以 `Authorization: Bearer` 方式调用 `/api/controller/**`。
+- **MCP 智能体接入（`McpClientManager`）**：展示可复制的 MCP 与 Token 端点，支持签发 AK/SK（SK 仅显示一次）、通过 `CapabilityPicker` 选择 L1–L4 预设或自由组合 6 项原子权限与可选网络白名单（`allowedNetworks`）、配置 Access Token 与 Refresh Token 有效期、在线修改配置（即时生效）、踢出令牌及吊销授权。
+- **API 密钥管理（`ApiKeyManager`）**：供外部程序以 `Authorization: Bearer` 方式调用 `/api/controller/**`，同样接入 `CapabilityPicker` 支持 L1–L4 预设/组合权限与网络白名单配置（创建与在线修改）。
 - 退出登录：红色按钮，退回登录门。
 
 ---
@@ -109,8 +110,8 @@
 ## 4. 数据模型（刻意对齐 ztncui，便于后续接真实接口）
 
 `src/lib.ts` 中的类型即 ztncui API 形态的映射：
-- `Member` ↔ `GET/POST /controller/network/:nwid/member/:id`（name / authorized / ipAssignments / bridge）
-- `Network` ↔ `GET/POST /controller/network/:nwid`（private / v4AssignMode / v6AssignMode / ipPool / routes / dns）
+- `Member` ↔ `GET/POST /controller/network/:nwid/member/:id`（name / authorized / ipAssignments / bridge / vMajor.vMinor.vRev 回退）
+- `Network` ↔ `GET/POST /controller/network/:nwid`（private / v4AssignMode / v6AssignMode / ipPool / routes / dns；关闭 DNS 发送空对象）
 - 关键函数：`memberGroup`（unauth/pending/assigned）、`ipInPool`、`nextFreeIp`、`isValidIp`、`ipInUse`、`poolText`、`countByNetwork`。
 
 ---
@@ -120,11 +121,14 @@
 |---|---|
 | `login()` / `changePassword()` | ✅ 已替换为 Passkey：后端 `/api/auth/status`、`/api/auth/passkey/{register,login}/{options,verify}` 校验并持久化到 `DATA_DIR/passkeys.json`，签发 HttpOnly cookie 会话 |
 | Passkey 与管理员信息管理 | ✅ 已实现：`/api/auth/passkeys`（列表/重命名/软删除）、`/api/auth/user`（修改显示名） |
-| `rename / assignManual / toggleAuth / toggleBridge` | ✅ 已实现：前端 `saveMember` `POST api/controller/network/:nwid/member/:id`（后端反向代理到 ZT 控制器，受会话保护） |
+| 能力分级目录 | ✅ 已实现：`GET /api/auth/capabilities` 返回 L1–L4 6 项原子能力与 5 组预设 |
+| MCP 智能体接入（AK/SK + RT） | ✅ 已实现：`/api/auth/mcp-clients*` 管理授权与网络白名单，`/api/mcp/{token,refresh,revoke}` 换取/轮换/吊销令牌，`/mcp` 提供 Streamable HTTP 25 个分级工具 |
+| 分级 API Key（REST 代理） | ✅ 已实现：`/api/auth/api-keys*`（含 `PUT /api/auth/api-keys/{id}`）管理能力组合与网络白名单 |
+| `rename / assignManual / toggleAuth / toggleBridge` | ✅ 已实现：前端 `saveMember` `POST api/controller/network/:nwid/member/:id`（后端反向代理到 ZT 控制器，受会话或分级 API Key 保护） |
 | 网络配置各项 | ✅ 已实现：前端 `saveNetwork` `POST api/controller/network/:nwid`；新建 `createNetworkApi`、删除 `deleteNetworkApi` / `deleteMemberApi` 均已接好 |
-| `MOCK_*` 数据 | ✅ 已实现：前端 `lib.ts` 经 `GET api/controller/network`、`api/controller/network/:nwid/member`、`api/controller/peer` 拉取真实数据并派生在线状态，**已彻底移除 mock 数据与 `USE_MOCK` 开关** |
+| `MOCK_*` 数据 | ✅ 已实现：前端 `lib.ts` 经 `GET api/controller/network`、`api/controller/network/:nwid/member`、`api/controller/peer`、`api/controller/status` 拉取真实数据并派生在线/中继/离线状态，**已彻底移除 mock 数据与 `USE_MOCK` 开关** |
 
-> 控制器代理：后端 `proxy.rs` 将 `/api/controller/<path>` 转发到环境变量 `ZT_CONTROLLER_URL`（默认 `http://host.docker.internal:9993`），并注入 `X-ZT1-Auth: <ZT_TOKEN>`。前端取数层已全面走相对路径 `api/controller`（兼容 `BASE_PATH` 子路径挂载）。
+> 控制器代理：后端 `proxy.rs` 将 `/api/controller/<path>` 转发到环境变量 `ZT_CONTROLLER_URL`（默认 `http://host.docker.internal:9993`），并注入 `X-ZT1-Auth: <ZT_TOKEN>`；支持 `/status`、`/health`、`/peer/{addr}`、`/moon*`、`/host/network*`（去 `/host` 前缀）、`/bond/*`、`/metrics`、`/unstable/*`，并一律禁止 `/config*`。前端取数层已全面走相对路径 `api/controller`（兼容 `BASE_PATH` 子路径挂载）。
 
 ---
 
@@ -148,7 +152,7 @@
 ### 7.2 目录
 ```
 zt-console-backend/        # Rust 单体
-  Cargo.toml  src/{main,auth,webauthn,proxy,static_files}.rs
+  Cargo.toml  src/{main,auth,webauthn,capabilities,mcp_auth,mcp,proxy,static_files}.rs
   Dockerfile             # 仅 FROM scratch，塞入「构建机原生 musl 交叉编译」产出的静态二进制
   build.sh               # 编排：构建前端 + 同步 dist + cargo build
 zt-member-ui/             # 前端（含 src/passkey.ts）
