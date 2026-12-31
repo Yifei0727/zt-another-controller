@@ -15,7 +15,29 @@ jobs:
   build:
     runs-on: [self-hosted, Linux, zt-ci]
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (bypass stale ghfast.top mirror)
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "20"
+        run: |
+          set -euo pipefail
+          REPO_URL="https://github.com/${{ github.repository }}.git"
+          SHA="${{ github.sha }}"
+          if [ ! -d .git ]; then
+            git init -q
+          fi
+          if git fetch --no-tags --depth=1 "$REPO_URL" "$SHA"; then
+            git checkout --force FETCH_HEAD
+          else
+            echo "Direct git fetch failed; trying GitHub API tarball fallback..."
+            rm -rf zt-member-ui zt-console-backend/src zt-console-backend/Cargo.toml zt-console-backend/Cargo.lock zt-console-backend/Dockerfile Dockerfile docker-compose.yml README.md
+            curl -fsSL --connect-timeout 15 --max-time 90 \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              "https://api.github.com/repos/${{ github.repository }}/tarball/$SHA" \
+              | tar -xz --strip-components=1
+          fi
 
       # 这台机器直连 static.rust-lang.org 极慢（~50KB/s），必须走 TUNA 镜像。
       # 前置已在 Runner 上装好 rustup + musl target + musl-tools，这里只需 export。
