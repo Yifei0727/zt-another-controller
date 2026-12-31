@@ -25,7 +25,7 @@ services:
     volumes:
       # 宿主机 ZT 控制器的 authtoken.secret 映射进容器（只读），作为 ZT_TOKEN 来源
       - /var/lib/zerotier-one/authtoken.secret:/var/lib/zerotier-one/authtoken.secret:ro
-      # 持久化管理员凭据（默认 admin/admin，请登录后立即在「设置」里改密码）
+      # 持久化 Passkey 通行密钥与 API Key 数据（首次启动在 docker logs 打印一次性绑定码）
       - zt-console-data:/data
 
     environment:
@@ -33,6 +33,10 @@ services:
       ZT_CONTROLLER_URL: http://host.docker.internal:9993
       # 未设置 ZT_TOKEN 时，默认读取已挂载的 /var/lib/zerotier-one/authtoken.secret。
       # 若改用 env 注入密钥：另设 ZT_TOKEN=<token>（见 main.rs）。
+      WEBAUTHN_RP_ID: "${WEBAUTHN_RP_ID:-one.kedyy.com}"
+      WEBAUTHN_ORIGIN: "${WEBAUTHN_ORIGIN:-https://one.kedyy.com}"
+      WEBAUTHN_RP_NAME: "${WEBAUTHN_RP_NAME:-ZeroTier 控制台}"
+      BASE_PATH: "${BASE_PATH:-/lan/console}"
       DATA_DIR: /data
       PORT: "3000"
 

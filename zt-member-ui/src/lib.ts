@@ -166,7 +166,7 @@ export function newNetworkDraft(): Network {
 // 宿主机 ZeroTier 控制器（会话保护 + X-ZT1-Auth 注入由后端完成）。
 // 前端不再持有任何 mock 数据。
 // ============================================================================
-export const API_BASE = '/api/controller'
+export const API_BASE = 'api/controller'
 export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
   const r = await fetch(API_BASE + path, { credentials: 'include', ...init })
   if (!r.ok) throw new Error(await r.text())
@@ -189,12 +189,12 @@ export interface ApiKeyIssued extends ApiKey {
   key: string // 明文，仅创建时返回一次
 }
 export async function fetchApiKeys(): Promise<ApiKey[]> {
-  const r = await fetch('/api/auth/api-keys', { credentials: 'include' })
+  const r = await fetch('api/auth/api-keys', { credentials: 'include' })
   if (!r.ok) throw new Error(await r.text())
   return (await r.json()) as ApiKey[]
 }
 export async function createApiKey(name: string): Promise<ApiKeyIssued> {
-  const r = await fetch('/api/auth/api-keys', {
+  const r = await fetch('api/auth/api-keys', {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
@@ -204,7 +204,7 @@ export async function createApiKey(name: string): Promise<ApiKeyIssued> {
   return (await r.json()) as ApiKeyIssued
 }
 export async function revokeApiKey(id: string): Promise<void> {
-  const r = await fetch(`/api/auth/api-keys/${id}`, { method: 'DELETE', credentials: 'include' })
+  const r = await fetch(`api/auth/api-keys/${id}`, { method: 'DELETE', credentials: 'include' })
   if (!r.ok) throw new Error(await r.text())
 }
 

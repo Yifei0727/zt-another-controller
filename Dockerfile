@@ -21,6 +21,10 @@ COPY --from=selector /zt-console-backend /zt-console-backend
 VOLUME ["/data"]
 ENV DATA_DIR=/data
 ENV ZT_CONTROLLER_URL=http://host.docker.internal:9993
+ENV WEBAUTHN_RP_ID=one.kedyy.com
+ENV WEBAUTHN_ORIGIN=https://one.kedyy.com
+ENV WEBAUTHN_RP_NAME="ZeroTier 控制台"
+ENV BASE_PATH=/lan/console
 ENV PORT=3000
 EXPOSE 3000
 ENTRYPOINT ["/zt-console-backend"]

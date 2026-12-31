@@ -1,18 +1,37 @@
 use axum::{
     body::Body,
-    extract::OriginalUri,
-    http::{header, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    extract::{OriginalUri, State},
+    http::{header, HeaderValue, StatusCode, Uri},
+    response::{IntoResponse, Redirect, Response},
 };
 use rust_embed::RustEmbed;
+
+use crate::AppState;
 
 #[derive(RustEmbed)]
 #[folder = "frontend-dist"]
 pub struct Assets;
 
 /// Serve embedded SPA assets with an `index.html` fallback for client routing.
-pub async fn serve(uri: OriginalUri) -> Response {
-    let p = uri.0.path().trim_start_matches('/').to_string();
+/// When mounted under a non-empty `base_path`, redirect exact `/<base_path>` to
+/// `/<base_path>/` so relative `./assets/...` and `api/...` URLs resolve inside it.
+pub async fn serve(State(st): State<AppState>, orig: OriginalUri, uri: Uri) -> Response {
+    if !st.base_path.is_empty() && orig.0.path() == st.base_path {
+        let target = match orig.0.query() {
+            Some(q) => format!("{}/?{q}", st.base_path),
+            None => format!("{}/", st.base_path),
+        };
+        return Redirect::permanent(&target).into_response();
+    }
+
+    // Strip base_path if not already stripped by Router::nest (e.g. direct `/<base_path>/` route).
+    let raw_path = uri.path();
+    let rel_path = if !st.base_path.is_empty() {
+        raw_path.strip_prefix(&st.base_path).unwrap_or(raw_path)
+    } else {
+        raw_path
+    };
+    let p = rel_path.trim_start_matches('/').to_string();
     let p = if p.is_empty() {
         "index.html".to_string()
     } else {

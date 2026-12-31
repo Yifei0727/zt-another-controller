@@ -37,9 +37,9 @@ import {
   Settings,
   NetworkSwitcher,
   LoginGate,
-  ChangePasswordSheet,
   NetworkIdChip,
 } from './components'
+import type { AuthUser } from './passkey'
 
 type View = 'members' | 'networks' | 'settings'
 
@@ -63,25 +63,25 @@ export default function App() {
       return false
     }
   })
-  // 后端标记「需强制改密」（首次启动随机密码登录后触发）。
-  const [mustChange, setMustChange] = useState(false)
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [controller, setController] = useState<ControllerStatus>({ address: '', apiVersion: 0, databaseReady: false })
 
   // 会话由后端签发 HttpOnly cookie 管理；挂载时向后端确认登录态。
   useEffect(() => {
-    fetch('/api/auth/me', { credentials: 'include' })
+    fetch('api/auth/me', { credentials: 'include' })
       .then(async (r) => {
         if (r.ok) {
           setAuthed(true)
           try {
             const d = await r.json()
-            setMustChange(Boolean(d.must_change))
+            if (d?.user) setAuthUser(d.user as AuthUser)
           } catch { /* ignore */ }
           try { localStorage.setItem('zt_auth', '1') } catch { /* ignore */ }
         } else {
           setAuthed(false)
+          setAuthUser(null)
           try { localStorage.removeItem('zt_auth') } catch { /* ignore */ }
         }
       })
@@ -142,48 +142,18 @@ export default function App() {
     }
   }
 
-  async function login(user: string, pass: string): Promise<boolean> {
-    try {
-      const r = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ user, pass }),
-      })
-      if (r.ok) {
-        try {
-          const d = await r.json()
-          setMustChange(Boolean(d.must_change))
-        } catch { /* ignore */ }
-        try { localStorage.setItem('zt_auth', '1') } catch { /* ignore */ }
-        setAuthed(true)
-        return true
-      }
-    } catch { /* ignore */ }
-    return false
+  function onAuthenticated(user?: AuthUser) {
+    if (user) setAuthUser(user)
+    try { localStorage.setItem('zt_auth', '1') } catch { /* ignore */ }
+    setAuthed(true)
   }
-  async function changePassword(current: string, next: string): Promise<boolean> {
-    try {
-      const r = await fetch('/api/auth/change-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ current, new: next }),
-      })
-      if (r.ok) {
-        setMustChange(false)
-        return true
-      }
-      return false
-    } catch {
-      return false
-    }
-  }
+
   async function logout() {
     try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' })
+      await fetch('api/auth/logout', { method: 'POST', credentials: 'include' })
     } catch { /* ignore */ }
     try { localStorage.removeItem('zt_auth') } catch { /* ignore */ }
+    setAuthUser(null)
     setAuthed(false)
   }
 
@@ -348,7 +318,7 @@ export default function App() {
   const isMembers = view === 'members'
   const isNetworks = view === 'networks'
 
-  if (!authed) return <LoginGate onLogin={login} />
+  if (!authed) return <LoginGate onAuthenticated={onAuthenticated} />
 
   return (
     <div className="min-h-screen app-bg flex flex-col md:flex-row">
@@ -550,16 +520,12 @@ export default function App() {
           defaultAutoAssign={defaultAutoAssign}
           onToggleDefaultAuto={() => setDefaultAutoAssign((v) => !v)}
           onLogout={logout}
-          onChangePassword={changePassword}
           onClose={() => setView('members')}
           controllerAddress={controller.address}
           apiVersion={controller.apiVersion}
+          authUser={authUser}
+          onUserUpdated={(u) => setAuthUser((prev) => ({ ...(prev ?? u), ...u }))}
         />
-      )}
-
-      {/* 首次登录强制改密：覆盖全屏、不可取消，改完才解锁 */}
-      {authed && mustChange && (
-        <ChangePasswordSheet forced onSubmit={changePassword} onCancel={() => setMustChange(false)} />
       )}
 
       {/* Phone detail sheet */}

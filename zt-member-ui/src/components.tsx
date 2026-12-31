@@ -20,6 +20,24 @@ import {
   revokeApiKey,
   copyText,
 } from './lib'
+import {
+  AuthStatus,
+  AuthUser,
+  PasskeyCapabilities,
+  PasskeyItem,
+  ProviderIconType,
+  deletePasskey,
+  detectPasskeyCapabilities,
+  fetchAuthStatus,
+  fetchPasskeys,
+  loginWithPasskey,
+  lookupAaguid,
+  registerPasskey,
+  renamePasskey,
+  signalAllAcceptedCredentials,
+  signalCurrentUserDetails,
+  updateAdminUser,
+} from './passkey'
 
 export function StatusDot({ status, size = 10 }: { status: Member['status']; size?: number }) {
   return (
@@ -776,113 +794,264 @@ export function NetworkConfig({
   )
 }
 
-export function ChangePasswordSheet({
-  onCancel,
-  onSubmit,
-  forced = false,
-}: {
-  onCancel: () => void
-  onSubmit: (cur: string, next: string) => Promise<boolean>
-  forced?: boolean
-}) {
-  const [cur, setCur] = useState('')
-  const [next, setNext] = useState('')
-  const [confirm, setConfirm] = useState('')
-  const [err, setErr] = useState('')
-  const [done, setDone] = useState(false)
-  async function submit(e: React.FormEvent) {
-    e.preventDefault()
-    setErr('')
-    if (!cur) {
-      setErr('请输入当前密码')
-      return
-    }
-    if (!next || next.length < 6) {
-      setErr('新密码至少 6 位')
-      return
-    }
-    if (next !== confirm) {
-      setErr('两次输入的新密码不一致')
-      return
-    }
-    const ok = await onSubmit(cur, next)
-    if (!ok) {
-      setErr('当前密码不正确')
-      return
-    }
-    setDone(true)
-    setTimeout(onCancel, 900)
+function PasskeyProviderIcon({ type }: { type: ProviderIconType }) {
+  const cls = 'w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 bg-white border border-separator text-sysblue'
+  if (type === 'key') {
+    return (
+      <span className={cls} aria-hidden>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+          <circle cx="8" cy="12" r="4" />
+          <path d="M12 12h9M18 12v3M21 12v2" />
+        </svg>
+      </span>
+    )
+  }
+  if (type === 'vault') {
+    return (
+      <span className={cls} aria-hidden>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+          <path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z" />
+          <circle cx="12" cy="11" r="2" />
+        </svg>
+      </span>
+    )
+  }
+  if (type === 'apple' || type === 'google' || type === 'windows') {
+    return (
+      <span className={cls} aria-hidden>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+          <path d="M12 3a5 5 0 0 1 5 5v2H7V8a5 5 0 0 1 5-5z" />
+          <rect x="5" y="10" width="14" height="10" rx="2.5" />
+          <circle cx="12" cy="15" r="1.4" fill="currentColor" stroke="none" />
+        </svg>
+      </span>
+    )
   }
   return (
-    <div
-      className="fixed inset-0 z-40 flex items-end sm:items-center justify-center bg-black/40 p-4"
-      onClick={forced ? undefined : onCancel}
-    >
-      <form
-        onSubmit={submit}
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[440px] glass-strong rounded-2xl p-5 flex flex-col"
-      >
-        <div className="flex justify-between items-center mb-4">
-          <span className="text-[17px] font-semibold text-black">
-            {forced ? '首次登录，请修改密码' : '修改密码'}
-          </span>
-          {!forced && (
-            <button type="button" onClick={onCancel} className="text-sysblue text-[15px]">
-              取消
-            </button>
-          )}
+    <span className={cls} aria-hidden>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+        <path d="M12 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z" />
+        <path d="M5 19c1-3.2 3.8-5 7-5 1.4 0 2.7.3 3.8 1" />
+        <circle cx="18.5" cy="17.5" r="2.2" />
+        <path d="M20.2 19.2L22 21" />
+      </svg>
+    </span>
+  )
+}
+
+function PasskeyManager() {
+  const [items, setItems] = useState<PasskeyItem[]>([])
+  const [caps, setCaps] = useState<PasskeyCapabilities | null>(null)
+  const [newName, setNewName] = useState('')
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editingName, setEditingName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const [notice, setNotice] = useState('')
+
+  const load = async (syncSignal = true) => {
+    try {
+      const data = await fetchPasskeys()
+      setItems(data.credentials)
+      if (syncSignal) {
+        await signalAllAcceptedCredentials(
+          data.rpId,
+          data.userId,
+          data.credentials.map((c) => c.id),
+        )
+      }
+    } catch (e) {
+      setErr(String(e instanceof Error ? e.message : e))
+    }
+  }
+
+  useEffect(() => {
+    load(true)
+    detectPasskeyCapabilities().then(setCaps)
+  }, [])
+
+  const fmt = (t: number | null) =>
+    t ? new Date(t * 1000).toLocaleString() : '从未'
+
+  const onAdd = async () => {
+    setBusy(true)
+    setErr('')
+    setNotice('')
+    try {
+      const res = await registerPasskey({ name: newName })
+      if (!res.ok) {
+        if (!res.cancelled && res.error) setErr(res.error)
+        return
+      }
+      setNewName('')
+      setNotice('已添加新通行密钥')
+      await load(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onSaveRename = async (id: string) => {
+    const trimmed = editingName.trim()
+    if (!trimmed) {
+      setErr('名称不能为空')
+      return
+    }
+    setBusy(true)
+    setErr('')
+    setNotice('')
+    try {
+      await renamePasskey(id, trimmed)
+      setEditingId(null)
+      setEditingName('')
+      await load(false)
+    } catch (e) {
+      setErr(String(e instanceof Error ? e.message : e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onDelete = async (id: string) => {
+    if (items.length <= 1) return
+    const ok = typeof window !== 'undefined' ? window.confirm('确定移除这把通行密钥？') : true
+    if (!ok) return
+    setBusy(true)
+    setErr('')
+    setNotice('')
+    try {
+      await deletePasskey(id)
+      setNotice('已移除通行密钥')
+      await load(true)
+    } catch (e) {
+      setErr(String(e instanceof Error ? e.message : e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="mt-4 border-t border-separator pt-4">
+      <div className="flex items-center justify-between mb-2">
+        <div className="text-[13px] font-medium text-black">通行密钥 (Passkey)</div>
+        <span className="text-[11px] text-sysgray">{items.length} 把</span>
+      </div>
+      <div className="text-[12px] text-sysgray leading-relaxed mb-3">
+        支持本机生物识别（Touch ID / Face ID / Windows Hello）以及外部 FIDO2 硬件密钥（如 YubiKey）。建议至少绑定两把以防设备丢失。
+      </div>
+
+      {err && <div className="text-[12px] text-[#FF3B30] mb-2">{err}</div>}
+      {notice && <div className="text-[12px] text-[#1A8A3A] mb-2">{notice}</div>}
+
+      <div className="space-y-2 mb-3">
+        {items.length === 0 && (
+          <div className="text-[12px] text-sysgray">暂无通行密钥</div>
+        )}
+        {items.map((k) => {
+          const info = lookupAaguid(k.aaguid)
+          const isSynced = k.deviceType === 'multiDevice' || k.backedUp
+          const isEditing = editingId === k.id
+          return (
+            <div key={k.id} className="p-2.5 rounded-xl bg-grouped flex items-start gap-2.5">
+              <PasskeyProviderIcon type={info.iconType} />
+              <div className="min-w-0 flex-1">
+                {isEditing ? (
+                  <div className="flex items-center gap-1.5 mb-1">
+                    <input
+                      value={editingName}
+                      onChange={(e) => setEditingName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') onSaveRename(k.id)
+                        if (e.key === 'Escape') setEditingId(null)
+                      }}
+                      autoFocus
+                      className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-white border border-sysblue text-[13px] text-black outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onSaveRename(k.id)}
+                      className="text-sysblue text-[12px] flex-shrink-0"
+                    >
+                      保存
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingId(null)}
+                      className="text-sysgray text-[12px] flex-shrink-0"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[13px] font-medium text-black truncate">{k.name}</span>
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                        isSynced
+                          ? 'bg-[#E5F0FF] text-sysblue'
+                          : 'bg-white text-sysgray border border-separator'
+                      }`}
+                    >
+                      {isSynced ? '同步' : '本机/硬件密钥'}
+                    </span>
+                  </div>
+                )}
+                <div className="text-[11px] text-sysgray truncate mt-0.5">
+                  {info.label} · 添加 {fmt(k.registeredAt)} · 最近使用 {fmt(k.lastUsedAt)}
+                </div>
+              </div>
+              {!isEditing && (
+                <div className="flex items-center gap-2 flex-shrink-0 ml-1">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setEditingId(k.id)
+                      setEditingName(k.name)
+                    }}
+                    className="text-sysblue text-[12px]"
+                  >
+                    重命名
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || items.length <= 1}
+                    title={items.length <= 1 ? '至少保留一把通行密钥' : '删除该通行密钥'}
+                    onClick={() => onDelete(k.id)}
+                    className="text-[#FF3B30] text-[12px] disabled:opacity-35 disabled:cursor-not-allowed"
+                  >
+                    {items.length <= 1 ? '至少保留一把' : '删除'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      {caps && !caps.supported ? (
+        <div className="text-[12px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+          当前访问环境不支持创建 Passkey，请通过已配置 HTTPS 的域名打开控制台。
         </div>
-        {forced && (
-          <p className="text-[12px] text-sysgray mb-3 leading-relaxed">
-            检测到这是随机生成的初始密码，系统要求您立即设置一个新密码后再继续使用。
-          </p>
-        )}
-        {done ? (
-          <div className="py-6 text-center">
-            <div className="w-12 h-12 rounded-full bg-[#34C759]/15 flex items-center justify-center mx-auto mb-3">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#34C759" strokeWidth="2.4">
-                <path d="M5 13l4 4L19 7" />
-              </svg>
-            </div>
-            <p className="text-[15px] text-black">密码已更新</p>
-          </div>
-        ) : (
-          <>
-            <div className="flex flex-col gap-2.5">
-              <input
-                type="password"
-                value={cur}
-                onChange={(e) => setCur(e.target.value)}
-                placeholder="当前密码"
-                autoFocus
-                className="w-full bg-white/70 border border-white/80 rounded-xl px-3.5 py-3 text-[15px] text-black outline-none placeholder:text-sysgray focus:border-sysblue"
-              />
-              <input
-                type="password"
-                value={next}
-                onChange={(e) => setNext(e.target.value)}
-                placeholder="新密码（至少 6 位）"
-                className="w-full bg-white/70 border border-white/80 rounded-xl px-3.5 py-3 text-[15px] text-black outline-none placeholder:text-sysgray focus:border-sysblue"
-              />
-              <input
-                type="password"
-                value={confirm}
-                onChange={(e) => setConfirm(e.target.value)}
-                placeholder="确认新密码"
-                className="w-full bg-white/70 border border-white/80 rounded-xl px-3.5 py-3 text-[15px] text-black outline-none placeholder:text-sysgray focus:border-sysblue"
-              />
-            </div>
-            {err && <p className="text-[12px] text-[#FF3B30] mt-2.5 text-center">{err}</p>}
-            <button
-              type="submit"
-              className="mt-5 w-full py-3 rounded-xl bg-sysblue text-white text-[15px] font-medium active:scale-[0.99] transition"
-            >
-              确认修改
-            </button>
-          </>
-        )}
-      </form>
+      ) : (
+        <div className="flex gap-2">
+          <input
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder="备注名称（可选，如 YubiKey）"
+            className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-grouped text-[13px] text-black outline-none border border-transparent focus:border-sysblue"
+          />
+          <button
+            type="button"
+            onClick={onAdd}
+            disabled={busy}
+            className="px-3.5 py-2 rounded-xl bg-sysblue text-white text-[13px] font-medium disabled:opacity-50 flex-shrink-0"
+          >
+            {busy ? '等待验证…' : '添加新 Passkey'}
+          </button>
+        </div>
+      )}
     </div>
   )
 }
@@ -956,7 +1125,7 @@ function ApiKeyManager() {
               {issued.key}
             </code>
             <button
-              onClick={() => navigator.clipboard.writeText(issued.key)}
+              onClick={() => copyText(issued.key)}
               className="text-sysblue text-[13px] flex-shrink-0"
             >
               复制
@@ -1024,24 +1193,61 @@ export function Settings({
   defaultAutoAssign,
   onToggleDefaultAuto,
   onLogout,
-  onChangePassword,
   onClose,
   controllerAddress,
   apiVersion,
+  authUser,
+  onUserUpdated,
 }: {
   defaultAutoAssign: boolean
   onToggleDefaultAuto: () => void
   onLogout: () => void
-  onChangePassword: (cur: string, next: string) => Promise<boolean>
   onClose: () => void
   controllerAddress: string
   apiVersion: number
+  authUser: AuthUser | null
+  onUserUpdated: (user: AuthUser) => void
 }) {
-  const [showPw, setShowPw] = useState(false)
+  const [displayDraft, setDisplayDraft] = useState(authUser?.displayName || authUser?.name || '管理员')
+  const [savingUser, setSavingUser] = useState(false)
+  const [userMsg, setUserMsg] = useState('')
+  useEffect(() => {
+    if (authUser) setDisplayDraft(authUser.displayName || authUser.name || '管理员')
+  }, [authUser?.displayName, authUser?.name])
+
+  const saveDisplayName = async () => {
+    if (!authUser) return
+    const trimmed = displayDraft.trim()
+    if (!trimmed || trimmed === authUser.displayName) {
+      setDisplayDraft(authUser.displayName || authUser.name)
+      return
+    }
+    setSavingUser(true)
+    setUserMsg('')
+    try {
+      const updated = await updateAdminUser(authUser.name, trimmed)
+      await signalCurrentUserDetails(updated.rpId, updated.userId, updated.name, updated.displayName)
+      onUserUpdated({
+        ...authUser,
+        id: updated.userId,
+        name: updated.name,
+        displayName: updated.displayName,
+        rpId: updated.rpId,
+      })
+      setUserMsg('已更新')
+      setTimeout(() => setUserMsg(''), 1500)
+    } catch {
+      setDisplayDraft(authUser.displayName || authUser.name)
+      setUserMsg('更新失败')
+    } finally {
+      setSavingUser(false)
+    }
+  }
+
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/30 p-4" onClick={onClose}>
       <div
-        className="w-full max-w-[480px] glass-strong rounded-2xl p-5"
+        className="w-full max-w-[520px] max-h-[90vh] overflow-auto glass-strong rounded-2xl p-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex justify-between items-center mb-3">
@@ -1052,7 +1258,26 @@ export function Settings({
         </div>
         <div className="border-t border-separator">
           <Row label="当前管理员">
-            <span className="text-[13px] text-black">admin</span>
+            <div className="flex items-center gap-2 min-w-0">
+              {userMsg && <span className="text-[11px] text-sysgray">{userMsg}</span>}
+              <input
+                value={displayDraft}
+                disabled={savingUser || !authUser}
+                onChange={(e) => setDisplayDraft(e.target.value)}
+                onBlur={saveDisplayName}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+                }}
+                aria-label="管理员显示名称"
+                className="text-right text-[13px] text-black bg-transparent outline-none w-36 focus:text-sysblue"
+              />
+            </div>
+          </Row>
+          <Row label="当前密钥">
+            <span className="text-[13px] text-sysgray truncate max-w-[60%]">{authUser?.passkeyName || '—'}</span>
+          </Row>
+          <Row label="Passkey 域名">
+            <span className="text-[13px] text-sysgray font-mono">{authUser?.rpId || '—'}</span>
           </Row>
           <Row label="控制器地址">
             <span className="text-[13px] text-sysgray">{controllerAddress || '—'}</span>
@@ -1069,23 +1294,15 @@ export function Settings({
         <div className="text-[12px] text-sysgray mt-4 leading-relaxed">
           对接宿主机 ZeroTier 控制器，操作实时生效。
         </div>
+        <PasskeyManager />
         <ApiKeyManager />
         <button
-          onClick={() => setShowPw(true)}
-          className="mt-4 w-full py-2.5 rounded-xl bg-white border border-sysblue text-sysblue text-[14px] font-medium"
-        >
-          修改密码
-        </button>
-        <button
           onClick={onLogout}
-          className="mt-3 w-full py-2.5 rounded-xl bg-white border border-[#FF3B30] text-[#FF3B30] text-[14px] font-medium"
+          className="mt-4 w-full py-2.5 rounded-xl bg-white border border-[#FF3B30] text-[#FF3B30] text-[14px] font-medium"
         >
           退出登录
         </button>
       </div>
-      {showPw && (
-        <ChangePasswordSheet onCancel={() => setShowPw(false)} onSubmit={onChangePassword} />
-      )}
     </div>
   )
 }
@@ -1273,61 +1490,183 @@ export function TabBar({
   )
 }
 
-// 登录门：提交后调用后端 /api/auth/login，凭据由服务端校验，会话用 HttpOnly cookie 维持。
-export function LoginGate({ onLogin }: { onLogin: (user: string, pass: string) => Promise<boolean> }) {
-  const [user, setUser] = useState('')
-  const [pass, setPass] = useState('')
+// 登录门：基于 WebAuthn / Passkey（首次未绑定时使用启动日志打印的一次性绑定码创建第一把密钥）。
+export function LoginGate({ onAuthenticated }: { onAuthenticated: (user?: AuthUser) => void }) {
+  const [status, setStatus] = useState<AuthStatus | null>(null)
+  const [caps, setCaps] = useState<PasskeyCapabilities | null>(null)
+  const [setupToken, setSetupToken] = useState('')
+  const [keyName, setKeyName] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
-  async function submit(e: React.FormEvent) {
+  const [cancelledMsg, setCancelledMsg] = useState('')
+
+  const loadStatus = async () => {
+    setLoading(true)
+    setErr('')
+    try {
+      const [st, cp] = await Promise.all([fetchAuthStatus(), detectPasskeyCapabilities()])
+      setStatus(st)
+      setCaps(cp)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '无法连接后端服务')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadStatus()
+  }, [])
+
+  const insecure = caps !== null && !caps.supported
+
+  async function onLoginClick() {
+    setErr('')
+    setCancelledMsg('')
+    setBusy(true)
+    try {
+      const res = await loginWithPasskey()
+      if (res.ok) {
+        onAuthenticated(res.user)
+        return
+      }
+      if (res.cancelled) {
+        setCancelledMsg(res.error || '已取消验证')
+      } else if (res.error) {
+        setErr(res.error)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function onBootstrapSubmit(e: React.FormEvent) {
     e.preventDefault()
     setErr('')
-    if (!user.trim() || !pass) {
-      setErr('请输入用户名和密码')
+    setCancelledMsg('')
+    if (!setupToken.trim()) {
+      setErr('请输入服务首次启动日志中的一次性绑定码')
       return
     }
-    const ok = await onLogin(user.trim(), pass)
-    if (!ok) setErr('用户名或密码不正确')
+    setBusy(true)
+    try {
+      const res = await registerPasskey({ setupToken: setupToken.trim(), name: keyName })
+      if (res.ok) {
+        onAuthenticated(res.user)
+        return
+      }
+      if (res.cancelled) {
+        setCancelledMsg(res.error || '已取消创建')
+      } else if (res.error) {
+        setErr(res.error)
+      }
+    } finally {
+      setBusy(false)
+    }
   }
+
   return (
     <div className="min-h-screen app-bg flex items-center justify-center p-5">
-      <form onSubmit={submit} className="w-full max-w-[360px] glass-strong rounded-[28px] p-6 flex flex-col">
+      <div className="w-full max-w-[380px] glass-strong rounded-[28px] p-6 flex flex-col">
         <div className="w-16 h-16 rounded-2xl bg-sysblue/10 flex items-center justify-center mx-auto mb-4">
           <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#007AFF" strokeWidth="1.8">
-            <rect x="4.5" y="10.5" width="15" height="10" rx="2.5" />
-            <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" />
-            <circle cx="12" cy="15.5" r="1.4" fill="#007AFF" stroke="none" />
+            <path d="M12 11a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z" />
+            <path d="M4.8 19c1.1-3.3 3.9-5.2 7.2-5.2 1.2 0 2.3.2 3.3.7" />
+            <circle cx="18.2" cy="17.2" r="2.4" />
+            <path d="M20 19l1.8 1.8" />
           </svg>
         </div>
         <h1 className="text-center text-[22px] font-semibold text-black mb-0.5">ZeroTier 控制台</h1>
-        <p className="text-center text-[13px] text-sysgray mb-6">管理员登录</p>
+        <p className="text-center text-[13px] text-sysgray mb-5">
+          {status && !status.initialized ? '首次配置 · 绑定管理员 Passkey' : 'Passkey 通行密钥登录'}
+        </p>
 
-        <div className="flex flex-col gap-2.5">
-          <input
-            value={user}
-            onChange={(e) => setUser(e.target.value)}
-            placeholder="用户名"
-            autoFocus
-            className="w-full bg-white/70 border border-white/80 rounded-xl px-3.5 py-3 text-[15px] text-black outline-none placeholder:text-sysgray focus:border-sysblue"
-          />
-          <input
-            type="password"
-            value={pass}
-            onChange={(e) => setPass(e.target.value)}
-            placeholder="密码"
-            className="w-full bg-white/70 border border-white/80 rounded-xl px-3.5 py-3 text-[15px] text-black outline-none placeholder:text-sysgray focus:border-sysblue"
-          />
-        </div>
+        {insecure && (
+          <div className="mb-4 rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-[12px] text-amber-800 leading-relaxed">
+            Passkey 需要可信的 HTTPS 域名上下文，请通过{' '}
+            <span className="font-mono break-all">
+              {status?.accessUrl || 'https://one.kedyy.com/lan/console/'}
+            </span>{' '}
+            访问本控制台。
+          </div>
+        )}
 
-        {err && <p className="text-[12px] text-[#FF3B30] mt-2.5 text-center">{err}</p>}
+        {loading ? (
+          <div className="py-6 text-center text-[13px] text-sysgray">正在连接服务…</div>
+        ) : !status ? (
+          <div className="flex flex-col gap-3">
+            {err && <p className="text-[12px] text-[#FF3B30] text-center">{err}</p>}
+            <button
+              type="button"
+              onClick={loadStatus}
+              className="w-full py-3 rounded-xl bg-sysblue text-white text-[15px] font-medium"
+            >
+              重试
+            </button>
+          </div>
+        ) : !status.initialized ? (
+          <form onSubmit={onBootstrapSubmit} className="flex flex-col gap-2.5">
+            <label htmlFor="setup-token" className="text-[12px] text-sysgray px-1">
+              一次性绑定码
+            </label>
+            <input
+              id="setup-token"
+              value={setupToken}
+              onChange={(e) => setSetupToken(e.target.value)}
+              placeholder="如 XXXX-XXXX-XXXX-XXXX"
+              autoFocus
+              disabled={busy || insecure}
+              className="w-full bg-white/70 border border-white/80 rounded-xl px-3.5 py-3 text-[15px] font-mono text-black outline-none placeholder:text-sysgray placeholder:font-sans focus:border-sysblue disabled:opacity-50"
+            />
+            <label htmlFor="passkey-name" className="text-[12px] text-sysgray px-1 mt-1">
+              通行密钥名称（可选）
+            </label>
+            <input
+              id="passkey-name"
+              value={keyName}
+              onChange={(e) => setKeyName(e.target.value)}
+              placeholder="如 MacBook Pro / iPhone"
+              disabled={busy || insecure}
+              className="w-full bg-white/70 border border-white/80 rounded-xl px-3.5 py-3 text-[15px] text-black outline-none placeholder:text-sysgray focus:border-sysblue disabled:opacity-50"
+            />
 
-        <button
-          type="submit"
-          className="mt-5 w-full py-3 rounded-xl bg-sysblue text-white text-[15px] font-medium active:scale-[0.99] transition"
-        >
-          登录
-        </button>
-        <p className="text-center text-[11px] text-sysgray mt-4">用户名 admin · 初始密码见服务首次启动日志</p>
-      </form>
+            {err && <p className="text-[12px] text-[#FF3B30] mt-1.5 text-center">{err}</p>}
+            {cancelledMsg && <p className="text-[12px] text-sysgray mt-1.5 text-center">{cancelledMsg}</p>}
+
+            <button
+              type="submit"
+              disabled={busy || insecure}
+              className="mt-3 w-full py-3 rounded-xl bg-sysblue text-white text-[15px] font-medium active:scale-[0.99] transition disabled:opacity-50"
+            >
+              {busy ? '等待验证…' : '创建并绑定 Passkey'}
+            </button>
+            <p className="text-center text-[11px] text-sysgray mt-3 leading-relaxed">
+              绑定码见服务首次启动日志（docker logs）· 域名{' '}
+              <span className="font-mono">{status.rpId}</span>
+            </p>
+          </form>
+        ) : (
+          <div className="flex flex-col">
+            <p className="text-center text-[12px] text-sysgray mb-4 leading-relaxed">
+              支持 Touch ID / Face ID / Windows Hello、YubiKey 或跨设备扫码验证。
+            </p>
+            {err && <p className="text-[12px] text-[#FF3B30] mb-3 text-center">{err}</p>}
+            {cancelledMsg && <p className="text-[12px] text-sysgray mb-3 text-center">{cancelledMsg}</p>}
+            <button
+              type="button"
+              onClick={onLoginClick}
+              disabled={busy || insecure}
+              className="w-full py-3 rounded-xl bg-sysblue text-white text-[15px] font-medium active:scale-[0.99] transition disabled:opacity-50"
+            >
+              {busy ? '等待验证…' : '使用 Passkey 登录'}
+            </button>
+            <p className="text-center text-[11px] text-sysgray mt-4 font-mono">
+              RP ID: {status.rpId}
+            </p>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

@@ -18,6 +18,10 @@ ENV DATA_DIR=/data
 ENV ZT_CONTROLLER_URL=http://host.docker.internal:9993
 # 密钥默认从 /var/lib/zerotier-one/authtoken.secret 读取（路径见 main.rs），
 # 把宿主该文件以只读挂载进容器即可，无需 ZT_TOKEN env。
+ENV WEBAUTHN_RP_ID=one.kedyy.com
+ENV WEBAUTHN_ORIGIN=https://one.kedyy.com
+ENV WEBAUTHN_RP_NAME="ZeroTier 控制台"
+ENV BASE_PATH=/lan/console
 ENV PORT=3000
 EXPOSE 3000
 ENTRYPOINT ["/zt-console-backend"]

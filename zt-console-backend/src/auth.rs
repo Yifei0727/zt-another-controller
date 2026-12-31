@@ -8,26 +8,13 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// PBKDF2-HMAC-SHA256 iteration count for password hashing.
-/// High enough to resist offline brute-force of the (random-must-change) admin
-/// password while staying fast for a single login (~few ms).
-const PBKDF2_ITERS: u32 = 200_000;
-/// Salt length in bytes (16 bytes -> 32 hex chars).
-const SALT_LEN: usize = 16;
-/// Derived key length in bytes.
-const DK_LEN: usize = 32;
+use crate::webauthn::{
+    aaguid_provider_name, b64url_encode, ct_eq, is_valid_b64url, parse_client_data,
+    verify_assertion, verify_registration, COSE_ALG_EDDSA, COSE_ALG_ES256, COSE_ALG_RS256,
+};
 
-// ============================================================================
-// 数据模型
-//   原方案只有单个 admin.json（无盐 SHA256）与 apikeys.json（整文件覆盖写）。
-//   现改为 users / api_keys 两个集合，并补齐审计字段：
-//     status     : "active" | "disabled"（禁用即软删除）
-//     created_at : 创建时间（epoch 秒）
-//     expires_at : 失效时间；有效时为 NULL，禁用/删除时写入当时时间
-//     created_by : 创建人用户名（首个 admin 为 "system"）
-//   密码哈希从「无盐 SHA256」升级为「PBKDF2-HMAC-SHA256」，legacy 格式在登录时惰性迁移。
-//   写入采用「临时文件 + rename」原子写，避免崩溃/断电导致整文件损坏锁死。
-// ============================================================================
+const CHALLENGE_TTL: Duration = Duration::from_secs(300);
+const SESSION_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 7);
 
 fn default_active() -> String {
     "active".to_string()
@@ -35,22 +22,217 @@ fn default_active() -> String {
 fn default_system() -> String {
     "system".to_string()
 }
+fn default_user_name() -> String {
+    "admin".to_string()
+}
+fn default_display_name() -> String {
+    "管理员".to_string()
+}
+
+// ============================================================================
+// WebAuthn 配置
+// ============================================================================
+
+pub fn normalize_origin(s: &str) -> String {
+    let trimmed = s.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        format!("{scheme}://{authority}")
+    } else {
+        trimmed.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn normalize_base_path(s: &str) -> String {
+    let trimmed = s.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WebAuthnConfig {
+    pub rp_id: String,
+    pub rp_name: String,
+    pub allowed_origins: Vec<String>,
+    pub base_path: String,
+}
+
+impl WebAuthnConfig {
+    pub fn from_env() -> Self {
+        let rp_id = std::env::var("WEBAUTHN_RP_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "one.kedyy.com".to_string());
+
+        let rp_name = std::env::var("WEBAUTHN_RP_NAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ZeroTier 控制台".to_string());
+
+        let allowed_origins = std::env::var("WEBAUTHN_ORIGIN")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(normalize_origin)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![format!("https://{rp_id}")]);
+
+        let base_path = match std::env::var("BASE_PATH") {
+            Ok(v) => normalize_base_path(&v),
+            Err(_) => "/lan/console".to_string(),
+        };
+
+        Self {
+            rp_id,
+            rp_name,
+            allowed_origins,
+            base_path,
+        }
+    }
+
+    pub fn primary_origin(&self) -> &str {
+        self.allowed_origins
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn access_url(&self) -> String {
+        format!("{}{}/", self.primary_origin(), self.base_path)
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.primary_origin().starts_with("https://")
+    }
+}
+
+// ============================================================================
+// 数据模型（DATA_DIR/passkeys.json 与 DATA_DIR/apikeys.json）
+//   采用「临时文件 + rename」原子写，避免崩溃损坏；
+//   吊销/删除为软删除（status="disabled"，记录 expires_at）。
+// ============================================================================
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AdminUser {
+    /// 32 随机字节的 unpadded Base64URL 字符串（用于 WebAuthn user.id 与 Signal API）。
+    pub id: String,
+    #[serde(default = "default_user_name")]
+    pub name: String,
+    #[serde(default = "default_display_name", rename = "displayName")]
+    pub display_name: String,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
-struct User {
+struct PasskeyRecord {
     id: String,
-    username: String,
-    /// 新格式：`pbkdf2$<iters>$<salt_hex>$<hash_hex>`；旧格式（惰性迁移）：`<sha256_hex>`。
-    pass_hash: String,
+    user_id: String,
+    name: String,
+    aaguid: String,
+    credential_public_key: String,
+    alg: i64,
+    device_type: String,
+    backed_up: bool,
+    #[serde(default)]
+    transports: Vec<String>,
+    counter: u32,
     #[serde(default = "default_active")]
     status: String,
     created_at: u64,
     #[serde(default)]
     expires_at: Option<u64>,
-    #[serde(default = "default_system")]
-    created_by: String,
     #[serde(default)]
-    must_change: bool,
+    last_used_at: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct PasskeyStore {
+    user: AdminUser,
+    #[serde(default)]
+    credentials: Vec<PasskeyRecord>,
+}
+
+impl PasskeyRecord {
+    fn to_public(&self) -> PasskeyPublic {
+        PasskeyPublic {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            aaguid: self.aaguid.clone(),
+            alg: self.alg,
+            device_type: self.device_type.clone(),
+            backed_up: self.backed_up,
+            transports: self.transports.clone(),
+            registered_at: self.created_at,
+            last_used_at: self.last_used_at,
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PasskeyPublic {
+    pub id: String,
+    pub name: String,
+    pub aaguid: String,
+    pub alg: i64,
+    #[serde(rename = "deviceType")]
+    pub device_type: String,
+    #[serde(rename = "backedUp")]
+    pub backed_up: bool,
+    pub transports: Vec<String>,
+    #[serde(rename = "registeredAt")]
+    pub registered_at: u64,
+    #[serde(rename = "lastUsedAt")]
+    pub last_used_at: Option<u64>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct PasskeyListResp {
+    #[serde(rename = "rpId")]
+    pub rp_id: String,
+    #[serde(rename = "userId")]
+    pub user_id: String,
+    pub credentials: Vec<PasskeyPublic>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct UserUpdateResp {
+    pub id: String,
+    #[serde(rename = "userId")]
+    pub user_id: String,
+    pub name: String,
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    #[serde(rename = "rpId")]
+    pub rp_id: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct AuthStatus {
+    pub initialized: bool,
+    #[serde(rename = "rpId")]
+    pub rp_id: String,
+    #[serde(rename = "rpName")]
+    pub rp_name: String,
+    pub origin: String,
+    #[serde(rename = "basePath")]
+    pub base_path: String,
+    #[serde(rename = "accessUrl")]
+    pub access_url: String,
+}
+
+#[derive(Clone)]
+pub struct SessionInfo {
+    pub user: AdminUser,
+    pub credential_id: String,
+    pub passkey_name: String,
+    pub rp_id: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -95,171 +277,90 @@ pub struct ApiKeyIssued {
     pub created_at: u64,
 }
 
-/// 暴露给 main.rs 的当前会话用户信息（不暴露 User 内部结构）。
-#[derive(Clone)]
-pub struct UserInfo {
-    pub username: String,
-    pub must_change: bool,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct UsersFile {
-    users: Vec<User>,
-}
 #[derive(Serialize, Deserialize, Default)]
 struct KeysFile {
     keys: Vec<ApiKey>,
 }
 
-pub struct AuthState {
-    users_path: PathBuf,
-    keys_path: PathBuf,
-    users: Mutex<Vec<User>>,
-    keys: Mutex<Vec<ApiKey>>,
-    sessions: Mutex<HashMap<String, (String, Instant)>>,
+#[derive(Deserialize)]
+pub struct RegisterResponsePayload {
+    #[serde(rename = "clientDataJSON")]
+    pub client_data_json: String,
+    #[serde(rename = "attestationObject")]
+    pub attestation_object: String,
+    #[serde(default)]
+    pub transports: Vec<String>,
 }
 
-// ---- 哈希工具 ----
+#[derive(Deserialize)]
+pub struct RegisterFinishReq {
+    pub id: String,
+    pub response: RegisterResponsePayload,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct LoginResponsePayload {
+    #[serde(rename = "clientDataJSON")]
+    pub client_data_json: String,
+    #[serde(rename = "authenticatorData")]
+    pub authenticator_data: String,
+    pub signature: String,
+    #[serde(rename = "userHandle", default)]
+    pub user_handle: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct LoginFinishReq {
+    pub id: String,
+    pub response: LoginResponsePayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthError {
+    Unauthorized(String),
+    CredentialNotFound(String),
+    BadRequest(String),
+    Conflict(String),
+    Internal(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChallengeKind {
+    RegisterBootstrap,
+    RegisterAuthenticated,
+    Authenticate,
+}
+
+struct PendingChallenge {
+    kind: ChallengeKind,
+    require_uv: bool,
+    created_at: Instant,
+}
+
+struct Session {
+    credential_id: String,
+    expires_at: Instant,
+}
+
+pub struct AuthState {
+    config: WebAuthnConfig,
+    passkeys_path: PathBuf,
+    keys_path: PathBuf,
+    store: Mutex<PasskeyStore>,
+    keys: Mutex<Vec<ApiKey>>,
+    challenges: Mutex<HashMap<String, PendingChallenge>>,
+    sessions: Mutex<HashMap<String, Session>>,
+    bootstrap_token: Mutex<Option<String>>,
+}
+
+// ---- 工具函数 ----
 
 fn sha256_hex(p: &str) -> String {
     let mut h = Sha256::new();
     h.update(p.as_bytes());
     format!("{:x}", h.finalize())
-}
-
-/// HMAC-SHA256 (RFC 2104)，块长 64 字节。
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let h = Sha256::digest(key);
-        k[..32].copy_from_slice(&h);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    for b in k.iter_mut() {
-        *b ^= 0x36;
-    }
-    let mut inner = Sha256::new();
-    inner.update(&k);
-    inner.update(data);
-    let inner = inner.finalize();
-    for b in k.iter_mut() {
-        *b ^= 0x36 ^ 0x5c;
-    }
-    let mut outer = Sha256::new();
-    outer.update(&k);
-    outer.update(inner);
-    let o = outer.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&o);
-    out
-}
-
-/// PBKDF2-HMAC-SHA256 (RFC 8018)，dk 长度须为 32。
-fn pbkdf2_sha256(pass: &[u8], salt: &[u8], iters: u32, dk: &mut [u8]) {
-    assert_eq!(dk.len(), DK_LEN);
-    let mut index: u32 = 1;
-    let mut offset = 0usize;
-    while offset < dk.len() {
-        let mut msg = salt.to_vec();
-        msg.push((index >> 24) as u8);
-        msg.push((index >> 16) as u8);
-        msg.push((index >> 8) as u8);
-        msg.push(index as u8);
-        let mut u = hmac_sha256(pass, &msg);
-        let mut t = u;
-        for _ in 1..iters {
-            u = hmac_sha256(pass, &u);
-            for j in 0..t.len() {
-                t[j] ^= u[j];
-            }
-        }
-        let take = std::cmp::min(dk.len() - offset, t.len());
-        dk[offset..offset + take].copy_from_slice(&t[..take]);
-        offset += take;
-        index += 1;
-    }
-}
-
-fn to_hex(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 2);
-    for x in b {
-        s.push_str(&format!("{:02x}", x));
-    }
-    s
-}
-
-fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = (bytes[i] as char).to_digit(16)?;
-        let lo = (bytes[i + 1] as char).to_digit(16)?;
-        out.push((hi * 16 + lo) as u8);
-        i += 2;
-    }
-    Some(out)
-}
-
-/// 用随机盐派生新格式哈希：`pbkdf2$<iters>$<salt_hex>$<hash_hex>`。
-fn pbkdf2_hash(pass: &str) -> String {
-    let mut rng = rand::thread_rng();
-    let salt: Vec<u8> = (0..SALT_LEN).map(|_| rng.gen::<u8>()).collect();
-    let mut dk = [0u8; DK_LEN];
-    pbkdf2_sha256(pass.as_bytes(), &salt, PBKDF2_ITERS, &mut dk);
-    format!(
-        "pbkdf2${}${}${}",
-        PBKDF2_ITERS,
-        to_hex(&salt),
-        to_hex(&dk)
-    )
-}
-
-/// 常量时间比较，避免计时侧信道。
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut r = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        r |= x ^ y;
-    }
-    r == 0
-}
-
-/// 校验存储的哈希。
-/// 返回：
-///   None                       -> 密码不匹配
-///   Some(true)                 -> 匹配，但为 legacy 格式，需惰性升级
-///   Some(false)                -> 匹配，新格式
-fn verify_pass(stored: &str, pass: &str) -> Option<bool> {
-    if let Some(rest) = stored.strip_prefix("pbkdf2$") {
-        let parts: Vec<&str> = rest.split('$').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        let iters: u32 = parts[0].parse().ok()?;
-        let salt = from_hex(parts[1])?;
-        let expected = from_hex(parts[2])?;
-        let mut dk = [0u8; DK_LEN];
-        pbkdf2_sha256(pass.as_bytes(), &salt, iters, &mut dk);
-        if ct_eq(&dk, &expected) {
-            Some(false)
-        } else {
-            None
-        }
-    } else {
-        // legacy：无盐 SHA256
-        if stored == sha256_hex(pass) {
-            Some(true)
-        } else {
-            None
-        }
-    }
 }
 
 fn now_secs() -> u64 {
@@ -270,12 +371,46 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn random_bytes_b64(len: usize) -> String {
+    let mut rng = rand::thread_rng();
+    let buf: Vec<u8> = (0..len).map(|_| rng.gen::<u8>()).collect();
+    b64url_encode(&buf)
+}
+
 fn random_token() -> String {
     let mut rng = rand::thread_rng();
     (0..32).map(|_| format!("{:02x}", rng.gen::<u8>())).collect()
 }
 
-// ---- 原子写 ----
+fn generate_setup_token() -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut rng = rand::thread_rng();
+    let raw: String = (0..16)
+        .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
+        .collect();
+    format!(
+        "{}-{}-{}-{}",
+        &raw[0..4],
+        &raw[4..8],
+        &raw[8..12],
+        &raw[12..16]
+    )
+}
+
+fn normalize_setup_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn new_admin_user() -> AdminUser {
+    AdminUser {
+        id: random_bytes_b64(32),
+        name: default_user_name(),
+        display_name: default_display_name(),
+    }
+}
 
 fn atomic_write<T: Serialize>(p: &Path, v: &T) -> std::io::Result<()> {
     let s = serde_json::to_string_pretty(v)
@@ -286,171 +421,532 @@ fn atomic_write<T: Serialize>(p: &Path, v: &T) -> std::io::Result<()> {
     Ok(())
 }
 
-// ---- AuthState 实现 ----
+fn read_passkeys(p: &Path) -> Option<PasskeyStore> {
+    let s = std::fs::read_to_string(p).ok()?;
+    let mut store: PasskeyStore = serde_json::from_str(&s).ok()?;
+    if !is_valid_b64url(&store.user.id) {
+        store.user.id = random_bytes_b64(32);
+    }
+    Some(store)
+}
+
+fn read_keys(p: &Path) -> Option<Vec<ApiKey>> {
+    let s = std::fs::read_to_string(p).ok()?;
+    let f: KeysFile = serde_json::from_str(&s).ok()?;
+    Some(f.keys)
+}
+
+fn print_bootstrap_banner(config: &WebAuthnConfig, token: &str, path: &Path) {
+    println!(
+        "\n\
+==============================================================\n\
+ ZT-CONSOLE 首次启动：请使用以下一次性绑定码注册管理员 Passkey\n\
+   访问地址 : {}\n\
+   RP ID    : {}\n\
+   绑定码   : {token}\n\
+   说明     : 在上述 HTTPS 地址打开控制台，输入绑定码并完成 Passkey\n\
+              创建（支持 Touch ID / Face ID / Windows Hello / YubiKey）。\n\
+              绑定成功后此码立即失效，凭据写入 {}。\n\
+              若需重置/遗失所有密钥，删除该文件并重启服务即可重新生成。\n\
+==============================================================\n",
+        config.access_url(),
+        config.rp_id,
+        path.display()
+    );
+}
+
+fn active_count(store: &PasskeyStore) -> usize {
+    store
+        .credentials
+        .iter()
+        .filter(|c| c.status == "active")
+        .count()
+}
+
+fn prune_challenges(map: &mut HashMap<String, PendingChallenge>) {
+    let now = Instant::now();
+    map.retain(|_, v| now.duration_since(v.created_at) < CHALLENGE_TTL);
+}
+
+// ============================================================================
+// AuthState 实现
+//   锁纪律：所有公共方法均绝不在持有一把 Mutex 时重入或嵌套获取另一把 Mutex，
+//   保存磁盘的方法接收已借用的守卫引用。
+// ============================================================================
 
 impl AuthState {
-    pub fn new(data_dir: &str) -> Self {
+    pub fn new(data_dir: &str, config: WebAuthnConfig) -> Self {
         let dir = Path::new(data_dir);
         let _ = std::fs::create_dir_all(dir);
 
-        let users_path = dir.join("users.json");
-        let mut users = if users_path.exists() {
-            read_users(&users_path).unwrap_or_default()
+        let passkeys_path = dir.join("passkeys.json");
+        let store = read_passkeys(&passkeys_path).unwrap_or_else(|| PasskeyStore {
+            user: new_admin_user(),
+            credentials: Vec::new(),
+        });
+
+        let bootstrap_token = if active_count(&store) == 0 {
+            let token = std::env::var("BOOTSTRAP_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(generate_setup_token);
+            print_bootstrap_banner(&config, &token, &passkeys_path);
+            let _ = std::io::stdout().flush();
+            Some(token)
         } else {
-            Vec::new()
+            None
         };
-        if users.is_empty() {
-            if let Some(legacy) = read_legacy_admin(&dir.join("admin.json")) {
-                // 从旧 admin.json 迁移：保留现有密码哈希（旧格式，登录时惰性升级为 PBKDF2），
-                // 避免升级部署后管理员被锁死。
-                let u = User {
-                    id: format!("usr_{}", random_token()),
-                    username: legacy.user,
-                    pass_hash: legacy.pass_hash,
-                    status: "active".to_string(),
-                    created_at: now_secs(),
-                    expires_at: None,
-                    created_by: "system".to_string(),
-                    must_change: legacy.must_change,
-                };
-                users.push(u);
-                if atomic_write(&users_path, &UsersFile { users: users.clone() }).is_err() {
-                    eprintln!("zt-console: 警告：无法写入 {}", users_path.display());
-                } else {
-                    println!("zt-console: 已从 admin.json 迁移管理员账户到 users.json");
-                }
-                let _ = std::io::stdout().flush();
-            } else {
-                // 首次全新启动：生成随机 admin 密码，PBKDF2 哈希，强制改密，仅打印一次。
-                let pw = generate_password();
-                let admin = User {
-                    id: format!("usr_{}", random_token()),
-                    username: "admin".to_string(),
-                    pass_hash: pbkdf2_hash(&pw),
-                    status: "active".to_string(),
-                    created_at: now_secs(),
-                    expires_at: None,
-                    created_by: "system".to_string(),
-                    must_change: true,
-                };
-                users.push(admin);
-                let _ = atomic_write(&users_path, &UsersFile { users: users.clone() });
-                print_first_run_banner(&pw);
-                let _ = std::io::stdout().flush();
-            }
-        }
 
         let keys_path = dir.join("apikeys.json");
         let keys = read_keys(&keys_path).unwrap_or_default();
 
         Self {
-            users_path,
+            config,
+            passkeys_path,
             keys_path,
-            users: Mutex::new(users),
+            store: Mutex::new(store),
             keys: Mutex::new(keys),
+            challenges: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            bootstrap_token: Mutex::new(bootstrap_token),
         }
     }
 
-    /// 写入 users.json。**调用方须已持有 `users` 锁并传入 guard 引用**；
-    /// 这里不再自行加锁，否则会与调用方形成可重入死锁（std::sync::Mutex 非可重入，
-    /// 同一线程重复 lock 会永久阻塞该 tokio 工作线程，导致服务静默卡死）。
-    fn save_users(&self, users: &Vec<User>) -> std::io::Result<()> {
-        atomic_write(&self.users_path, &UsersFile { users: users.clone() })
+    fn save_passkeys(&self, store: &PasskeyStore) -> std::io::Result<()> {
+        atomic_write(&self.passkeys_path, store)
     }
 
-    /// 同 save_users，针对 apikeys.json。
     fn save_keys(&self, keys: &Vec<ApiKey>) -> std::io::Result<()> {
         atomic_write(&self.keys_path, &KeysFile { keys: keys.clone() })
     }
 
-    pub fn login(&self, user: &str, pass: &str) -> Option<(String, bool)> {
-        // 锁内只做校验/升级，记录是否需回写与 must_change，随后释放锁再 save，
-        // 避免 save_users 再次加同一把锁导致可重入死锁。
-        let (need_upgrade, must_change) = {
-            let mut users = self.users.lock().unwrap();
-            let u = users
-                .iter_mut()
-                .find(|u| u.username == user && u.status == "active")?;
-            let matched = verify_pass(&u.pass_hash, pass)?;
-            let mc = u.must_change;
-            if matched {
-                // legacy 格式惰性升级为新格式。
-                u.pass_hash = pbkdf2_hash(pass);
-                (true, mc)
-            } else {
-                (false, mc)
-            }
-        };
-        if need_upgrade {
-            let users = self.users.lock().unwrap();
-            let _ = self.save_users(&users);
-        }
+    fn create_session(&self, credential_id: &str) -> String {
         let token = random_token();
-        let exp = Instant::now() + Duration::from_secs(60 * 60 * 24 * 7);
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(token.clone(), (user.to_string(), exp));
-        Some((token, must_change))
+        let expires_at = Instant::now() + SESSION_TTL;
+        self.sessions.lock().unwrap().insert(
+            token.clone(),
+            Session {
+                credential_id: credential_id.to_string(),
+                expires_at,
+            },
+        );
+        token
     }
 
-    /// 当前会话对应的用户（用于 /me、记录 created_by）。
-    pub fn user_by_token(&self, token: &str) -> Option<UserInfo> {
-        let s = self.sessions.lock().unwrap();
-        let username = s.get(token).map(|(u, _)| u.clone())?;
-        self.users
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|u| u.username == username)
-            .map(|u| UserInfo {
-                username: u.username.clone(),
-                must_change: u.must_change,
-            })
+    pub fn is_https_origin(&self) -> bool {
+        self.config.is_https()
+    }
+
+    pub fn status(&self) -> AuthStatus {
+        let initialized = active_count(&self.store.lock().unwrap()) > 0;
+        AuthStatus {
+            initialized,
+            rp_id: self.config.rp_id.clone(),
+            rp_name: self.config.rp_name.clone(),
+            origin: self.config.primary_origin().to_string(),
+            base_path: self.config.base_path.clone(),
+            access_url: self.config.access_url(),
+        }
     }
 
     /// 校验会话（仅 cookie，不含 API key）。
     pub fn valid(&self, token: &str) -> bool {
         let mut s = self.sessions.lock().unwrap();
-        if let Some((_, exp)) = s.get(token) {
-            if Instant::now() < *exp {
+        if let Some(sess) = s.get(token) {
+            if Instant::now() < sess.expires_at {
                 return true;
             }
             s.remove(token);
-            false
-        } else {
-            false
         }
+        false
+    }
+
+    pub fn session_info(&self, token: &str) -> Option<SessionInfo> {
+        let cred_id = {
+            let mut s = self.sessions.lock().unwrap();
+            match s.get(token) {
+                Some(sess) if Instant::now() < sess.expires_at => sess.credential_id.clone(),
+                Some(_) => {
+                    s.remove(token);
+                    return None;
+                }
+                None => return None,
+            }
+        };
+        let store = self.store.lock().unwrap();
+        let passkey_name = store
+            .credentials
+            .iter()
+            .find(|c| c.id == cred_id && c.status == "active")
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "通行密钥".to_string());
+        Some(SessionInfo {
+            user: store.user.clone(),
+            credential_id: cred_id,
+            passkey_name,
+            rp_id: self.config.rp_id.clone(),
+        })
     }
 
     pub fn logout(&self, token: &str) {
         self.sessions.lock().unwrap().remove(token);
     }
 
-    pub fn change_password(&self, token: &str, current: &str, new: &str) -> bool {
-        let username = match self.user_by_token(token) {
-            Some(u) => u.username,
-            None => return false,
+    pub fn begin_register(
+        &self,
+        session_token: Option<&str>,
+        setup_token: Option<&str>,
+    ) -> Result<serde_json::Value, AuthError> {
+        let has_valid_session = session_token.map(|t| self.valid(t)).unwrap_or(false);
+
+        let (initialized, user, exclude) = {
+            let store = self.store.lock().unwrap();
+            let init = active_count(&store) > 0;
+            let exclude: Vec<serde_json::Value> = store
+                .credentials
+                .iter()
+                .filter(|c| c.status == "active")
+                .map(|c| {
+                    let mut obj = serde_json::json!({
+                        "type": "public-key",
+                        "id": c.id,
+                    });
+                    if !c.transports.is_empty() {
+                        obj["transports"] = serde_json::json!(c.transports);
+                    }
+                    obj
+                })
+                .collect();
+            (init, store.user.clone(), exclude)
         };
-        let mut users = self.users.lock().unwrap();
-        let u = match users.iter_mut().find(|u| u.username == username) {
-            Some(u) => u,
-            None => return false,
+
+        let kind = if initialized {
+            if !has_valid_session {
+                return Err(AuthError::Unauthorized("unauthorized".into()));
+            }
+            ChallengeKind::RegisterAuthenticated
+        } else {
+            let expected = self
+                .bootstrap_token
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| AuthError::Unauthorized("bootstrap token unavailable".into()))?;
+            let provided = setup_token.unwrap_or("");
+            let exp_norm = normalize_setup_token(&expected);
+            let prov_norm = normalize_setup_token(provided);
+            if prov_norm.is_empty() || !ct_eq(prov_norm.as_bytes(), exp_norm.as_bytes()) {
+                return Err(AuthError::Unauthorized("绑定码不正确".into()));
+            }
+            ChallengeKind::RegisterBootstrap
         };
-        if verify_pass(&u.pass_hash, current).is_none() {
-            return false;
+
+        let challenge = random_bytes_b64(32);
+        {
+            let mut ch = self.challenges.lock().unwrap();
+            prune_challenges(&mut ch);
+            ch.insert(
+                challenge.clone(),
+                PendingChallenge {
+                    kind,
+                    require_uv: false,
+                    created_at: Instant::now(),
+                },
+            );
         }
-        u.pass_hash = pbkdf2_hash(new);
-        u.must_change = false;
-        // 仍持有 users 锁；save_users 不再自行加锁，直接传入 guard。
-        if self.save_users(&users).is_err() {
-            return false;
+
+        // 省略 authenticatorAttachment，同时兼容平台 Passkey 与 YubiKey 等硬件密钥。
+        Ok(serde_json::json!({
+            "challenge": challenge,
+            "rp": {
+                "id": self.config.rp_id,
+                "name": self.config.rp_name,
+            },
+            "user": {
+                "id": user.id,
+                "name": user.name,
+                "displayName": user.display_name,
+            },
+            "pubKeyCredParams": [
+                { "type": "public-key", "alg": COSE_ALG_EDDSA },
+                { "type": "public-key", "alg": COSE_ALG_ES256 },
+                { "type": "public-key", "alg": COSE_ALG_RS256 }
+            ],
+            "excludeCredentials": exclude,
+            "authenticatorSelection": {
+                "residentKey": "required",
+                "requireResidentKey": true,
+                "userVerification": "preferred"
+            },
+            "attestation": "none",
+            "timeout": 60000
+        }))
+    }
+
+    pub fn finish_register(
+        &self,
+        session_token: Option<&str>,
+        req: RegisterFinishReq,
+    ) -> Result<(PasskeyPublic, Option<String>, AdminUser, String), AuthError> {
+        let (_, cd) = parse_client_data(&req.response.client_data_json)
+            .map_err(|e| AuthError::BadRequest(format!("invalid clientDataJSON: {e}")))?;
+
+        let pending = {
+            let mut ch = self.challenges.lock().unwrap();
+            prune_challenges(&mut ch);
+            ch.remove(&cd.challenge)
+                .ok_or_else(|| AuthError::Unauthorized("challenge invalid or expired".into()))?
+        };
+
+        match pending.kind {
+            ChallengeKind::RegisterAuthenticated => {
+                if !session_token.map(|t| self.valid(t)).unwrap_or(false) {
+                    return Err(AuthError::Unauthorized("unauthorized".into()));
+                }
+            }
+            ChallengeKind::RegisterBootstrap => {}
+            ChallengeKind::Authenticate => {
+                return Err(AuthError::BadRequest("wrong challenge type".into()));
+            }
         }
-        // 改密后使其它会话失效，但保留执行改密的会话。
-        let mut s = self.sessions.lock().unwrap();
-        s.retain(|k, _| k == token);
-        true
+
+        let verified = verify_registration(
+            &self.config.rp_id,
+            &self.config.allowed_origins,
+            &cd.challenge,
+            pending.require_uv,
+            &req.id,
+            &req.response.client_data_json,
+            &req.response.attestation_object,
+        )
+        .map_err(AuthError::BadRequest)?;
+
+        let custom_name = req
+            .name
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let name = custom_name
+            .map(|s| s.to_string())
+            .or_else(|| aaguid_provider_name(&verified.aaguid).map(|s| s.to_string()))
+            .unwrap_or_else(|| "通行密钥".to_string());
+
+        let (public, user) = {
+            let mut store = self.store.lock().unwrap();
+            if pending.kind == ChallengeKind::RegisterBootstrap && active_count(&store) > 0 {
+                return Err(AuthError::Conflict("passkey already initialized".into()));
+            }
+            if store
+                .credentials
+                .iter()
+                .any(|c| c.status == "active" && c.id == verified.credential_id)
+            {
+                return Err(AuthError::Conflict("passkey already registered".into()));
+            }
+            let record = PasskeyRecord {
+                id: verified.credential_id.clone(),
+                user_id: store.user.id.clone(),
+                name,
+                aaguid: verified.aaguid,
+                credential_public_key: verified.credential_public_key_b64,
+                alg: verified.alg,
+                device_type: verified.device_type,
+                backed_up: verified.backed_up,
+                transports: req.response.transports,
+                counter: verified.sign_count,
+                status: "active".to_string(),
+                created_at: now_secs(),
+                expires_at: None,
+                last_used_at: None,
+            };
+            let pub_rec = record.to_public();
+            store.credentials.push(record);
+            if let Err(e) = self.save_passkeys(&store) {
+                store.credentials.pop();
+                return Err(AuthError::Internal(format!("failed to persist passkey: {e}")));
+            }
+            (pub_rec, store.user.clone())
+        };
+
+        let new_session = if pending.kind == ChallengeKind::RegisterBootstrap {
+            *self.bootstrap_token.lock().unwrap() = None;
+            Some(self.create_session(&public.id))
+        } else {
+            None
+        };
+
+        Ok((public, new_session, user, self.config.rp_id.clone()))
+    }
+
+    pub fn begin_login(&self) -> Result<serde_json::Value, AuthError> {
+        if active_count(&self.store.lock().unwrap()) == 0 {
+            return Err(AuthError::BadRequest("not initialized".into()));
+        }
+        let challenge = random_bytes_b64(32);
+        {
+            let mut ch = self.challenges.lock().unwrap();
+            prune_challenges(&mut ch);
+            ch.insert(
+                challenge.clone(),
+                PendingChallenge {
+                    kind: ChallengeKind::Authenticate,
+                    require_uv: false,
+                    created_at: Instant::now(),
+                },
+            );
+        }
+        Ok(serde_json::json!({
+            "challenge": challenge,
+            "rpId": self.config.rp_id,
+            "allowCredentials": [],
+            "userVerification": "preferred",
+            "timeout": 60000
+        }))
+    }
+
+    pub fn finish_login(
+        &self,
+        req: LoginFinishReq,
+    ) -> Result<(String, AdminUser, String, String), AuthError> {
+        let (_, cd) = parse_client_data(&req.response.client_data_json)
+            .map_err(|e| AuthError::BadRequest(format!("invalid clientDataJSON: {e}")))?;
+
+        let pending = {
+            let mut ch = self.challenges.lock().unwrap();
+            prune_challenges(&mut ch);
+            ch.remove(&cd.challenge)
+                .ok_or_else(|| AuthError::Unauthorized("challenge invalid or expired".into()))?
+        };
+        if pending.kind != ChallengeKind::Authenticate {
+            return Err(AuthError::BadRequest("wrong challenge type".into()));
+        }
+
+        let (cred_id, user, passkey_name) = {
+            let mut store = self.store.lock().unwrap();
+            let expected_user_id = store.user.id.clone();
+            let idx = store
+                .credentials
+                .iter()
+                .position(|c| c.status == "active" && c.id == req.id)
+                .ok_or_else(|| AuthError::CredentialNotFound("credential not found".into()))?;
+
+            let verified = verify_assertion(
+                &self.config.rp_id,
+                &self.config.allowed_origins,
+                &cd.challenge,
+                pending.require_uv,
+                &store.credentials[idx].credential_public_key,
+                store.credentials[idx].counter,
+                &expected_user_id,
+                &req.response.client_data_json,
+                &req.response.authenticator_data,
+                &req.response.signature,
+                req.response.user_handle.as_deref(),
+            )
+            .map_err(AuthError::Unauthorized)?;
+
+            let c = &mut store.credentials[idx];
+            c.counter = verified.sign_count;
+            c.device_type = verified.device_type;
+            c.backed_up = verified.backed_up;
+            c.last_used_at = Some(now_secs());
+            let cid = c.id.clone();
+            let pname = c.name.clone();
+            let _ = self.save_passkeys(&store);
+            (cid, store.user.clone(), pname)
+        };
+
+        let token = self.create_session(&cred_id);
+        Ok((token, user, passkey_name, self.config.rp_id.clone()))
+    }
+
+    pub fn list_passkeys(&self) -> PasskeyListResp {
+        let store = self.store.lock().unwrap();
+        let credentials = store
+            .credentials
+            .iter()
+            .filter(|c| c.status == "active")
+            .map(|c| c.to_public())
+            .collect();
+        PasskeyListResp {
+            rp_id: self.config.rp_id.clone(),
+            user_id: store.user.id.clone(),
+            credentials,
+        }
+    }
+
+    pub fn rename_passkey(&self, id: &str, name: &str) -> Result<PasskeyPublic, AuthError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AuthError::BadRequest("名称不能为空".into()));
+        }
+        let mut store = self.store.lock().unwrap();
+        let idx = store
+            .credentials
+            .iter()
+            .position(|c| c.status == "active" && c.id == id)
+            .ok_or_else(|| AuthError::CredentialNotFound("credential not found".into()))?;
+        let old = store.credentials[idx].name.clone();
+        store.credentials[idx].name = trimmed.to_string();
+        if let Err(e) = self.save_passkeys(&store) {
+            store.credentials[idx].name = old;
+            return Err(AuthError::Internal(format!("failed to save passkey: {e}")));
+        }
+        Ok(store.credentials[idx].to_public())
+    }
+
+    pub fn delete_passkey(&self, current_session_token: &str, id: &str) -> Result<(), AuthError> {
+        {
+            let mut store = self.store.lock().unwrap();
+            if active_count(&store) <= 1 {
+                return Err(AuthError::BadRequest("至少保留一把通行密钥".into()));
+            }
+            let idx = store
+                .credentials
+                .iter()
+                .position(|c| c.status == "active" && c.id == id)
+                .ok_or_else(|| AuthError::CredentialNotFound("credential not found".into()))?;
+            store.credentials[idx].status = "disabled".to_string();
+            store.credentials[idx].expires_at = Some(now_secs());
+            if let Err(e) = self.save_passkeys(&store) {
+                store.credentials[idx].status = "active".to_string();
+                store.credentials[idx].expires_at = None;
+                return Err(AuthError::Internal(format!("failed to save passkey: {e}")));
+            }
+        }
+        // 使使用该密钥登录的其他会话失效，保留当前操作会话。
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|tok, s| tok == current_session_token || s.credential_id != id);
+        Ok(())
+    }
+
+    pub fn update_user(
+        &self,
+        name: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<UserUpdateResp, AuthError> {
+        let mut store = self.store.lock().unwrap();
+        let old_name = store.user.name.clone();
+        let old_display = store.user.display_name.clone();
+        if let Some(n) = name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            store.user.name = n.to_string();
+        }
+        if let Some(d) = display_name.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            store.user.display_name = d.to_string();
+        }
+        if let Err(e) = self.save_passkeys(&store) {
+            store.user.name = old_name;
+            store.user.display_name = old_display;
+            return Err(AuthError::Internal(format!("failed to save user: {e}")));
+        }
+        Ok(UserUpdateResp {
+            id: store.user.id.clone(),
+            user_id: store.user.id.clone(),
+            name: store.user.name.clone(),
+            display_name: store.user.display_name.clone(),
+            rp_id: self.config.rp_id.clone(),
+        })
     }
 
     /// 仅代理（/api/controller/*）用：会话或 API key 均可。
@@ -462,7 +958,6 @@ impl AuthState {
         let mut ks = self.keys.lock().unwrap();
         if let Some(k) = ks.iter_mut().find(|k| k.status == "active" && k.hash == hash) {
             k.last_used_at = Some(now_secs());
-            // 仍持有 keys 锁；save_keys 不再自行加锁，传入 guard。
             let _ = self.save_keys(&ks);
             true
         } else {
@@ -470,7 +965,7 @@ impl AuthState {
         }
     }
 
-    /// 颁发 API key。created_by 取当前会话用户名。
+    /// 颁发 API key。created_by 取当前会话管理员名或密钥名。
     pub fn issue_api_key(&self, name: &str, created_by: &str) -> Option<ApiKeyIssued> {
         let mut rng = rand::thread_rng();
         let raw: String = (0..32).map(|_| format!("{:02x}", rng.gen::<u8>())).collect();
@@ -540,101 +1035,317 @@ impl AuthState {
     }
 }
 
-// ---- 读取 ----
-
-fn read_users(p: &Path) -> Option<Vec<User>> {
-    let s = std::fs::read_to_string(p).ok()?;
-    let f: UsersFile = serde_json::from_str(&s).ok()?;
-    Some(f.users)
-}
-
-fn read_keys(p: &Path) -> Option<Vec<ApiKey>> {
-    let s = std::fs::read_to_string(p).ok()?;
-    let f: KeysFile = serde_json::from_str(&s).ok()?;
-    Some(f.keys)
-}
-
-/// 兼容旧版 admin.json（单管理员、无盐 SHA256）。
-#[derive(Deserialize)]
-struct LegacyAdmin {
-    user: String,
-    pass_hash: String,
-    #[serde(default)]
-    must_change: bool,
-}
-fn read_legacy_admin(p: &Path) -> Option<LegacyAdmin> {
-    let s = std::fs::read_to_string(p).ok()?;
-    serde_json::from_str(&s).ok()
-}
-
-/// 生成强随机密码（16 字符，排除易混字符）。
-fn generate_password() -> String {
-    const CHARSET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut rng = rand::thread_rng();
-    (0..16)
-        .map(|_| {
-            let idx = rng.gen_range(0..CHARSET.len());
-            CHARSET[idx] as char
-        })
-        .collect()
-}
-
-fn print_first_run_banner(pw: &str) {
-    println!(
-        "\n\
-==============================================================\n\
- ZT-CONSOLE 首次启动：管理员初始密码（随机生成，请妥善保存）\n\
-   用户名 : admin\n\
-   密码   : {pw}\n\
-   说明   : 密码哈希(PBKDF2-HMAC-SHA256)已写入 DATA_DIR/users.json。\n\
-           登录后系统会强制要求修改密码（「设置 → 修改密码」）。\n\
-           此提示仅首次启动时打印一次；若遗失请删除 users.json 重新生成。\n\
-==============================================================\n"
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ciborium::Value;
+    use ring::digest::{digest, SHA256};
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    #[test]
-    fn pbkdf2_sha256_known_vectors() {
-        // RFC 兼容测试向量（PBKDF2-HMAC-SHA256）。
-        let cases: &[(&[u8], &[u8], u32, &str)] = &[
-            (
-                b"password",
-                b"salt",
-                1,
-                "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
-            ),
-            (
-                b"password",
-                b"salt",
-                2,
-                "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
-            ),
-            (
-                b"password",
-                b"salt",
-                4096,
-                "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
-            ),
-        ];
-        for (p, s, c, expected) in cases {
-            let mut dk = [0u8; 32];
-            pbkdf2_sha256(p, s, *c, &mut dk);
-            assert_eq!(to_hex(&dk), *expected, "iters={c}");
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zt-console-auth-test-{}-{}-{}",
+            label,
+            std::process::id(),
+            random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_config() -> WebAuthnConfig {
+        WebAuthnConfig {
+            rp_id: "one.kedyy.com".into(),
+            rp_name: "ZeroTier 控制台".into(),
+            allowed_origins: vec!["https://one.kedyy.com".into()],
+            base_path: "/lan/console".into(),
         }
     }
 
     #[test]
-    fn verify_roundtrip() {
-        let h = pbkdf2_hash("s3cret-pass");
-        assert!(verify_pass(&h, "s3cret-pass") == Some(false));
-        assert!(verify_pass(&h, "wrong") == None);
-        // legacy
-        let legacy = sha256_hex("s3cret-pass");
-        assert!(verify_pass(&legacy, "s3cret-pass") == Some(true));
-        assert!(verify_pass(&legacy, "nope") == None);
+    fn normalize_origin_and_base_path_cases() {
+        assert_eq!(
+            normalize_origin("https://one.kedyy.com/lan/console"),
+            "https://one.kedyy.com"
+        );
+        assert_eq!(
+            normalize_origin(" https://one.kedyy.com:8443/a/b?c=1#d "),
+            "https://one.kedyy.com:8443"
+        );
+        assert_eq!(normalize_origin("https://one.kedyy.com/"), "https://one.kedyy.com");
+        assert_eq!(normalize_base_path("/"), "");
+        assert_eq!(normalize_base_path(""), "");
+        assert_eq!(normalize_base_path("  /// "), "");
+        assert_eq!(normalize_base_path("/lan/console/"), "/lan/console");
+        assert_eq!(normalize_base_path("lan/console"), "/lan/console");
+        let cfg = test_config();
+        assert_eq!(cfg.access_url(), "https://one.kedyy.com/lan/console/");
+    }
+
+    fn gen_ed25519() -> (Ed25519KeyPair, Vec<u8>) {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let cose_map = Value::Map(vec![
+            (Value::Integer(1.into()), Value::Integer(1.into())),
+            (Value::Integer(3.into()), Value::Integer(COSE_ALG_EDDSA.into())),
+            (Value::Integer((-1).into()), Value::Integer(6.into())),
+            (
+                Value::Integer((-2).into()),
+                Value::Bytes(kp.public_key().as_ref().to_vec()),
+            ),
+        ]);
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(&cose_map, &mut buf).unwrap();
+        (kp, buf)
+    }
+
+    fn build_reg_req(
+        rp_id: &str,
+        origin: &str,
+        challenge: &str,
+        cred_id_raw: &[u8],
+        cose_key: &[u8],
+        name: Option<&str>,
+    ) -> RegisterFinishReq {
+        let cd = serde_json::json!({
+            "type": "webauthn.create",
+            "challenge": challenge,
+            "origin": origin,
+            "crossOrigin": false
+        });
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(digest(&SHA256, rp_id.as_bytes()).as_ref());
+        auth_data.push(0x01 | 0x04 | 0x08 | 0x10 | 0x40);
+        auth_data.extend_from_slice(&0u32.to_be_bytes());
+        auth_data.extend_from_slice(&[0u8; 16]);
+        auth_data.extend_from_slice(&(cred_id_raw.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(cred_id_raw);
+        auth_data.extend_from_slice(cose_key);
+        let att = Value::Map(vec![
+            (Value::Text("fmt".into()), Value::Text("none".into())),
+            (Value::Text("attStmt".into()), Value::Map(vec![])),
+            (Value::Text("authData".into()), Value::Bytes(auth_data)),
+        ]);
+        let mut att_buf = Vec::new();
+        ciborium::ser::into_writer(&att, &mut att_buf).unwrap();
+        RegisterFinishReq {
+            id: b64url_encode(cred_id_raw),
+            response: RegisterResponsePayload {
+                client_data_json: b64url_encode(&serde_json::to_vec(&cd).unwrap()),
+                attestation_object: b64url_encode(&att_buf),
+                transports: vec!["internal".into()],
+            },
+            name: name.map(|s| s.to_string()),
+        }
+    }
+
+    fn build_login_req(
+        rp_id: &str,
+        origin: &str,
+        challenge: &str,
+        cred_id_raw: &[u8],
+        user_id: &str,
+        kp: &Ed25519KeyPair,
+        sign_count: u32,
+    ) -> LoginFinishReq {
+        let cd = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": origin,
+            "crossOrigin": false
+        });
+        let cd_raw = serde_json::to_vec(&cd).unwrap();
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(digest(&SHA256, rp_id.as_bytes()).as_ref());
+        auth_data.push(0x01 | 0x04 | 0x08 | 0x10);
+        auth_data.extend_from_slice(&sign_count.to_be_bytes());
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(digest(&SHA256, &cd_raw).as_ref());
+        let sig = kp.sign(&signed);
+        LoginFinishReq {
+            id: b64url_encode(cred_id_raw),
+            response: LoginResponsePayload {
+                client_data_json: b64url_encode(&cd_raw),
+                authenticator_data: b64url_encode(&auth_data),
+                signature: b64url_encode(sig.as_ref()),
+                user_handle: Some(user_id.to_string()),
+            },
+        }
+    }
+
+    #[test]
+    fn bootstrap_login_replay_delete_and_apikey_flow() {
+        let dir = test_dir("full");
+        let auth = AuthState::new(dir.to_str().unwrap(), test_config());
+        let setup_tok = auth.bootstrap_token.lock().unwrap().clone().unwrap();
+
+        assert!(!auth.status().initialized);
+        // Wrong bootstrap token rejected.
+        assert!(matches!(
+            auth.begin_register(None, Some("WRONG-TOKEN")),
+            Err(AuthError::Unauthorized(_))
+        ));
+
+        // First registration with hyphens/lowercase stripped matches.
+        let lower_compact = setup_tok.replace('-', "").to_lowercase();
+        let reg_opts = auth.begin_register(None, Some(&lower_compact)).unwrap();
+        let ch1 = reg_opts["challenge"].as_str().unwrap().to_string();
+        let user_id = reg_opts["user"]["id"].as_str().unwrap().to_string();
+        assert!(is_valid_b64url(&ch1));
+        assert!(is_valid_b64url(&user_id));
+
+        let (kp1, cose1) = gen_ed25519();
+        let (pk1, sess_opt, _user, rp_id) = auth
+            .finish_register(
+                None,
+                build_reg_req(
+                    "one.kedyy.com",
+                    "https://one.kedyy.com",
+                    &ch1,
+                    b"cred-device-1",
+                    &cose1,
+                    Some("MacBook"),
+                ),
+            )
+            .unwrap();
+        assert_eq!(rp_id, "one.kedyy.com");
+        assert!(auth.status().initialized);
+        let sess1 = sess_opt.expect("bootstrap should issue session");
+        assert!(auth.valid(&sess1));
+
+        // Bootstrap token immediately invalidated; unauth register must fail.
+        assert!(auth.bootstrap_token.lock().unwrap().is_none());
+        assert!(matches!(
+            auth.begin_register(None, Some(&setup_tok)),
+            Err(AuthError::Unauthorized(_))
+        ));
+
+        // Login with cred 1 succeeds, challenge replay fails.
+        let login_opts = auth.begin_login().unwrap();
+        let lch = login_opts["challenge"].as_str().unwrap().to_string();
+        let login_req = build_login_req(
+            "one.kedyy.com",
+            "https://one.kedyy.com",
+            &lch,
+            b"cred-device-1",
+            &user_id,
+            &kp1,
+            0,
+        );
+        let (sess2, _u, pname, _) = auth.finish_login(login_req).unwrap();
+        assert_eq!(pname, "MacBook");
+        assert!(auth.valid(&sess2));
+
+        let replay_req = build_login_req(
+            "one.kedyy.com",
+            "https://one.kedyy.com",
+            &lch,
+            b"cred-device-1",
+            &user_id,
+            &kp1,
+            0,
+        );
+        assert!(matches!(
+            auth.finish_login(replay_req),
+            Err(AuthError::Unauthorized(_))
+        ));
+
+        // Unknown credential returns CredentialNotFound (HTTP 404).
+        let login_opts2 = auth.begin_login().unwrap();
+        let lch2 = login_opts2["challenge"].as_str().unwrap().to_string();
+        let unknown_req = build_login_req(
+            "one.kedyy.com",
+            "https://one.kedyy.com",
+            &lch2,
+            b"missing-cred",
+            &user_id,
+            &kp1,
+            0,
+        );
+        assert!(matches!(
+            auth.finish_login(unknown_req),
+            Err(AuthError::CredentialNotFound(_))
+        ));
+
+        // Deleting last passkey is rejected.
+        assert!(matches!(
+            auth.delete_passkey(&sess1, &pk1.id),
+            Err(AuthError::BadRequest(_))
+        ));
+
+        // Add second passkey while authenticated.
+        let reg2_opts = auth.begin_register(Some(&sess1), None).unwrap();
+        let ch2 = reg2_opts["challenge"].as_str().unwrap().to_string();
+        let (kp2, cose2) = gen_ed25519();
+        let (pk2, sess_none, _, _) = auth
+            .finish_register(
+                Some(&sess1),
+                build_reg_req(
+                    "one.kedyy.com",
+                    "https://one.kedyy.com",
+                    &ch2,
+                    b"cred-device-2",
+                    &cose2,
+                    Some("iPhone"),
+                ),
+            )
+            .unwrap();
+        assert!(sess_none.is_none());
+
+        // Rename passkey 2 and update admin user.
+        let renamed = auth.rename_passkey(&pk2.id, "YubiKey 备用").unwrap();
+        assert_eq!(renamed.name, "YubiKey 备用");
+        let updated_user = auth.update_user(Some("owner"), Some("控制台管理员")).unwrap();
+        assert_eq!(updated_user.name, "owner");
+        assert_eq!(updated_user.display_name, "控制台管理员");
+
+        // Deleting passkey 1 now succeeds (keeping sess1 alive, revoking sess2).
+        auth.delete_passkey(&sess1, &pk1.id).unwrap();
+        assert!(auth.valid(&sess1));
+        assert!(!auth.valid(&sess2));
+        assert_eq!(auth.list_passkeys().credentials.len(), 1);
+
+        // Deleted credential returns CredentialNotFound (404).
+        let login_opts3 = auth.begin_login().unwrap();
+        let lch3 = login_opts3["challenge"].as_str().unwrap().to_string();
+        assert!(matches!(
+            auth.finish_login(build_login_req(
+                "one.kedyy.com",
+                "https://one.kedyy.com",
+                &lch3,
+                b"cred-device-1",
+                &user_id,
+                &kp1,
+                0
+            )),
+            Err(AuthError::CredentialNotFound(_))
+        ));
+
+        // Login with passkey 2 works.
+        let login_opts4 = auth.begin_login().unwrap();
+        let lch4 = login_opts4["challenge"].as_str().unwrap().to_string();
+        let (sess3, _, _, _) = auth
+            .finish_login(build_login_req(
+                "one.kedyy.com",
+                "https://one.kedyy.com",
+                &lch4,
+                b"cred-device-2",
+                &user_id,
+                &kp2,
+                0,
+            ))
+            .unwrap();
+        assert!(auth.valid(&sess3));
+
+        // API key issue / authenticate / revoke intact.
+        let issued = auth.issue_api_key("ci-bot", "owner").unwrap();
+        assert!(auth.authenticate(&issued.key));
+        assert!(!auth.valid(&issued.key));
+        assert!(auth.revoke_api_key(&issued.id));
+        assert!(!auth.authenticate(&issued.key));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

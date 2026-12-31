@@ -68,10 +68,12 @@
 ## 3. 页面与交互
 
 ### 3.1 登录门（全站前置，`LoginGate`）
-- 未登录不渲染任何控制台内容，仅显示全屏 `.app-bg` + 居中 `.glass-strong` 卡片（锁图标、标题、用户名/密码输入框、登录按钮）。
-- 凭据由**后端**校验（`/api/auth/login`，HttpOnly cookie 会话）；错误显示红字“用户名或密码不正确”。
-- 首次启动后端随机生成管理员密码（打印到 `docker logs`，仅一次），登录后被强制要求改密（`ChangePasswordSheet forced`）。
-- 登录态由后端会话维持；挂载时 `/api/auth/me` 恢复；`logout()` 清会话退回登录门。
+- 未登录不渲染任何控制台内容，仅显示全屏 `.app-bg` + 居中 `.glass-strong` 卡片。
+- 采用 **WebAuthn / FIDO2 Passkey** 认证（配置默认 `RP ID = one.kedyy.com`、`origin = https://one.kedyy.com`、`BASE_PATH = /lan/console`），不再提供用户名/密码输入框。
+- **未初始化（0 把有效密钥）**：展示一次性绑定码输入框（`setupToken`，来自服务首次启动日志）和可选密钥备注名，点击「创建并绑定 Passkey」完成首把密钥绑定并自动签发会话 Cookie（`Path=/lan/console`）。
+- **已初始化**：展示「使用 Passkey 登录」主按钮，支持 Touch ID / Face ID / Windows Hello、YubiKey 及跨设备扫码验证；遇到非安全上下文（如纯 HTTP 非 localhost）时提示改用 HTTPS 域名并禁用操作按钮。
+- 凭据由**后端**校验（相对路径 `api/auth/passkey/*`，HttpOnly cookie 会话，HTTPS 下带 `Secure`）；未知凭据返回 404 并在支持的浏览器调用 `PublicKeyCredential.signalUnknownCredential`。
+- 登录态由后端会话维持；挂载时 `api/auth/me` 恢复；`logout()` 清会话退回登录门。
 
 ### 3.2 成员管理（核心）
 - **分段筛选**：未认证 / 已认证（默认“已认证”）。未认证 = 刚加入、尚未授权的终端。
@@ -96,8 +98,10 @@
 - 新建网络：`newNetworkDraft()` 生成草稿并立即进入配置。
 
 ### 3.4 设置（`Settings`）
-- 当前管理员（admin）、控制器地址、版本、默认自动分配 IP 开关。
-- **修改密码**（`ChangePasswordSheet`）：当前密码 / 新密码（≥6 位）/ 确认新密码；校验当前密码正确、两次一致；成功显示绿勾“密码已更新”并自动关闭。改后新密码生效。
+- 弹窗支持滚动（`max-h-[90vh] overflow-auto`）。
+- 顶部信息行：当前管理员（可内联修改显示名，调 `PUT api/auth/user` 并触发 `signalCurrentUserDetails`）、当前密钥名称、Passkey 域名（`rpId`）、控制器地址、版本、默认自动分配 IP 开关。
+- **通行密钥管理（`PasskeyManager`）**：列出全部有效密钥（图标基于 AAGUID 离线映射、同步/本机硬件密钥徽标、添加时间、最近使用时间），支持添加新 Passkey（兼容平台生物识别与 YubiKey）、重命名、删除（禁止删除最后一把密钥），并在加载与删除后调用 `signalAllAcceptedCredentials` 同步浏览器凭据库。
+- **API 密钥管理（`ApiKeyManager`）**：供外部程序以 `Authorization: Bearer` 方式调用 `/api/controller/**`。
 - 退出登录：红色按钮，退回登录门。
 
 ---
@@ -114,22 +118,22 @@
 ## 5. 真实对接映射
 | 现原型（本地态） | 真实接口 / 现状 |
 |---|---|
-| `login()` 比对本地 creds | ✅ 已实现：后端 `/api/auth/login` 校验 `data/admin.json`，签发 HttpOnly cookie 会话；前端不再持有凭据 |
-| `changePassword()` 改本地 | ✅ 已实现：后端 `/api/auth/change-password` 改写 `admin.json` 并使旧会话失效 |
-| `rename / assignManual / toggleAuth / toggleBridge` | ✅ 已实现：前端 `saveMember` `POST /api/controller/network/:nwid/member/:id`（后端反向代理到 ZT 控制器，受会话保护） |
-| 网络配置各项 | ✅ 已实现：前端 `saveNetwork` `POST /api/controller/network/:nwid`；新建 `createNetworkApi`、删除 `deleteNetworkApi` / `deleteMemberApi` 均已接好 |
-| `MOCK_*` 数据 | ✅ 已实现：前端 `lib.ts` 经 `GET /api/controller/network`、`/api/controller/network/:nwid/member`、`/api/controller/peer` 拉取真实数据并派生在线状态，**已彻底移除 mock 数据与 `USE_MOCK` 开关** |
+| `login()` / `changePassword()` | ✅ 已替换为 Passkey：后端 `/api/auth/status`、`/api/auth/passkey/{register,login}/{options,verify}` 校验并持久化到 `DATA_DIR/passkeys.json`，签发 HttpOnly cookie 会话 |
+| Passkey 与管理员信息管理 | ✅ 已实现：`/api/auth/passkeys`（列表/重命名/软删除）、`/api/auth/user`（修改显示名） |
+| `rename / assignManual / toggleAuth / toggleBridge` | ✅ 已实现：前端 `saveMember` `POST api/controller/network/:nwid/member/:id`（后端反向代理到 ZT 控制器，受会话保护） |
+| 网络配置各项 | ✅ 已实现：前端 `saveNetwork` `POST api/controller/network/:nwid`；新建 `createNetworkApi`、删除 `deleteNetworkApi` / `deleteMemberApi` 均已接好 |
+| `MOCK_*` 数据 | ✅ 已实现：前端 `lib.ts` 经 `GET api/controller/network`、`api/controller/network/:nwid/member`、`api/controller/peer` 拉取真实数据并派生在线状态，**已彻底移除 mock 数据与 `USE_MOCK` 开关** |
 
-> 控制器代理：后端 `proxy.rs` 将 `/api/controller/<path>` 转发到环境变量 `ZT_CONTROLLER_URL`（默认 `http://host.docker.internal:9993`），并注入 `X-ZT1-Auth: <ZT_TOKEN>`。前端取数层已全面走真实接口（`apiFetch`）。
+> 控制器代理：后端 `proxy.rs` 将 `/api/controller/<path>` 转发到环境变量 `ZT_CONTROLLER_URL`（默认 `http://host.docker.internal:9993`），并注入 `X-ZT1-Auth: <ZT_TOKEN>`。前端取数层已全面走相对路径 `api/controller`（兼容 `BASE_PATH` 子路径挂载）。
 
 ---
 
 ## 6. 已知约定 / 注意
-- **首次启动随机密码 + 强制改密**：`DATA_DIR/admin.json` 不存在时，后端随机生成 16 位初始密码（仅含无歧义字符），哈希写入 `admin.json` 并标记 `must_change:true`，**把明文密码打印到控制台 / `docker logs` 一次**（横幅提示）。登录成功后前端读取 `must_change` 立即弹出不可取消的「修改密码」覆盖层，改完才解锁。改密后 `must_change:false` 持久化；`admin.json` 已存在（含旧文件无此字段，默认 false）不再打印横幅、不再强制改密。若初始密码遗失，删除 `admin.json` 重启即可重新生成。
-- 会话为内存态（改密时仅失效**其他**会话，保留当前会话以免改密后被踢出）；重启后端需重新登录；凭据存于挂载卷 `DATA_DIR=/data`。
+- **首次启动一次性绑定码**：`DATA_DIR/passkeys.json` 不存在或无有效 Passkey 时，后端生成一次性绑定码（`BOOTSTRAP_TOKEN` env 可覆写）并打印到控制台 / `docker logs`。首把 Passkey 注册验证成功后绑定码立即失效并自动签发登录会话。若所有 Passkey 均遗失，删除 `DATA_DIR/passkeys.json` 并重启即可重新绑定。
+- 会话为内存态（删除某把 Passkey 时仅失效用该密钥建立的**其他**会话，保留当前会话）；重启后端需重新登录；凭据存于挂载卷 `DATA_DIR=/data`。
 - 玻璃效果依赖 `backdrop-filter`，需现代浏览器；环境压暗仅作用于背景与玻璃，内容卡片保持纯白。
 - 删空所有网络属退化态（当前不特殊处理），真实对接后由后端约束。
-- 后端监听 `0.0.0.0:${PORT:-3000}`；仅需 HTTP（静态托管 + 反向代理），无外部依赖。
+- 后端监听 `0.0.0.0:${PORT:-3000}`；仅需 HTTP（静态托管 + 反向代理），TLS 由前置 Cloudflare Tunnel 或反代终结。
 
 ---
 
@@ -144,10 +148,10 @@
 ### 7.2 目录
 ```
 zt-console-backend/        # Rust 单体
-  Cargo.toml  src/{main,auth,proxy,static_files}.rs
+  Cargo.toml  src/{main,auth,webauthn,proxy,static_files}.rs
   Dockerfile             # 仅 FROM scratch，塞入「构建机原生 musl 交叉编译」产出的静态二进制
   build.sh               # 编排：构建前端 + 同步 dist + cargo build
-zt-member-ui/             # 前端（同上）
+zt-member-ui/             # 前端（含 src/passkey.ts）
 ```
 
 ### 7.3 环境变量
@@ -156,7 +160,12 @@ zt-member-ui/             # 前端（同上）
 | `ZT_CONTROLLER_URL` | `http://host.docker.internal:9993` | 容器内可达的 ZT 控制器地址 |
 | `ZT_TOKEN` | 空（优先级最高） | 控制器 `X-ZT1-Auth` token（env 注入方式） |
 | `ZT_TOKEN_FILE` | `/var/lib/zerotier-one/authtoken.secret` | 未设 `ZT_TOKEN` 时读取的密钥文件路径（挂载宿主 secret 文件） |
-| `DATA_DIR` | `data` | 管理员凭据持久化目录（容器内建议挂卷 `/data`） |
+| `WEBAUTHN_RP_ID` | `one.kedyy.com` | Passkey Relying Party ID（域名） |
+| `WEBAUTHN_ORIGIN` | `https://<WEBAUTHN_RP_ID>` | 允许的 HTTPS 来源（仅协议+域名，不含路径；逗号分隔） |
+| `WEBAUTHN_RP_NAME` | `ZeroTier 控制台` | Passkey 创建时显示的应用名 |
+| `BASE_PATH` | `/lan/console` | 挂载子路径（设为 `/` 可挂载到根路径） |
+| `BOOTSTRAP_TOKEN` | 随机生成并打印 | 可选：预设首次绑定码 |
+| `DATA_DIR` | `data` | 通行密钥与 API Key 持久化目录（容器内建议挂卷 `/data`） |
 | `PORT` | `3000` | 监听端口（容器内外均为 3000） |
 
 ### 7.4 构建（本网络环境：原生 musl 交叉编译 + scratch）

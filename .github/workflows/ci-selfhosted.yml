@@ -51,3 +51,48 @@ jobs:
         run: |
           ls -lh zt-console-backend/target/x86_64-unknown-linux-musl/release/zt-console-backend
           file zt-console-backend/target/x86_64-unknown-linux-musl/release/zt-console-backend
+
+      - name: Deploy to 10.88.8.1
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          # 根 .dockerignore 排除了 **/target，这里用临时目录仅打包 musl 静态二进制与 scratch Dockerfile，
+          # 既零外网拉取又保证构建上下文最小。
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/zt-console-backend/target/x86_64-unknown-linux-musl/release"
+          cp zt-console-backend/target/x86_64-unknown-linux-musl/release/zt-console-backend \
+             "$STAGE/zt-console-backend/target/x86_64-unknown-linux-musl/release/zt-console-backend"
+          cp zt-console-backend/Dockerfile "$STAGE/Dockerfile"
+          docker build -t zt-console:latest "$STAGE"
+
+          if [ -f "$HOME/zt-console/docker-compose.yml" ]; then
+            echo "Deploying via $HOME/zt-console/docker-compose.yml (ZT_HOST=10.88.8.1)"
+            cd "$HOME/zt-console"
+            ZT_HOST=10.88.8.1 docker compose up -d --force-recreate
+          else
+            echo "Deploying via repo docker-compose.yml (ZT_HOST=10.88.8.1)"
+            ZT_HOST=10.88.8.1 docker compose up -d --no-build --force-recreate
+          fi
+
+          docker ps --filter name=zt-console --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://10.88.8.1:3000/lan/console/api/auth/status >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "Health check failed on http://10.88.8.1:3000/lan/console/api/auth/status"
+            exit 1
+          fi
+
+          # 安全注意：仓库为 PUBLIC，切勿在此打印 docker logs（含一次性绑定码）！仅输出公开状态接口。
+          curl -fsS http://10.88.8.1:3000/lan/console/api/auth/status
+          echo ""
+          CODE_UI=$(curl -sS -o /dev/null -w "%{http_code}" http://10.88.8.1:3000/lan/console/)
+          echo "GET /lan/console/ -> HTTP $CODE_UI"
+          test "$CODE_UI" = "200"

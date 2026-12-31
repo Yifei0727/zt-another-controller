@@ -1,6 +1,7 @@
 mod auth;
 mod proxy;
 mod static_files;
+mod webauthn;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{any, delete, get, post},
+    routing::{any, delete, get, post, put},
     Json, Router,
 };
 use serde_json::json;
@@ -19,6 +20,17 @@ pub struct AppState {
     pub auth: Arc<auth::AuthState>,
     pub controller_url: String,
     pub controller_token: String,
+    pub base_path: String,
+}
+
+impl AppState {
+    fn cookie_path(&self) -> &str {
+        if self.base_path.is_empty() {
+            "/"
+        } else {
+            &self.base_path
+        }
+    }
 }
 
 /// Extract the auth token from either the `zt_session` cookie or an
@@ -49,6 +61,24 @@ fn unauthorized() -> Response {
     let mut r = Json(json!({ "error": "unauthorized" })).into_response();
     *r.status_mut() = StatusCode::UNAUTHORIZED;
     r
+}
+
+fn auth_error_response(err: auth::AuthError) -> Response {
+    let (status, msg) = match err {
+        auth::AuthError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
+        auth::AuthError::CredentialNotFound(m) => (StatusCode::NOT_FOUND, m),
+        auth::AuthError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+        auth::AuthError::Conflict(m) => (StatusCode::CONFLICT, m),
+        auth::AuthError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+    };
+    let mut r = Json(json!({ "error": msg })).into_response();
+    *r.status_mut() = status;
+    r
+}
+
+fn build_session_cookie(token: &str, max_age: u64, path: &str, secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!("zt_session={token}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={max_age}{sec}")
 }
 
 /// Resolve the ZeroTier controller auth token.
@@ -90,11 +120,20 @@ async fn main() {
         .unwrap_or_else(|_| "http://host.docker.internal:9993".into());
     let controller_token = resolve_controller_token();
     let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| "data".into());
-    let auth = Arc::new(auth::AuthState::new(&data_dir));
+    let webauthn_cfg = auth::WebAuthnConfig::from_env();
+    let base_path = webauthn_cfg.base_path.clone();
+    println!(
+        "zt-console: WebAuthn RP ID = {}, origins = {:?}, BASE_PATH = {}",
+        webauthn_cfg.rp_id,
+        webauthn_cfg.allowed_origins,
+        if base_path.is_empty() { "/" } else { &base_path }
+    );
+    let auth = Arc::new(auth::AuthState::new(&data_dir, webauthn_cfg));
     let state = AppState {
         auth,
         controller_url,
         controller_token,
+        base_path: base_path.clone(),
     };
 
     let port: u16 = std::env::var("PORT")
@@ -103,88 +142,175 @@ async fn main() {
         .unwrap_or(3000);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
 
-    let app = Router::new()
+    let inner = Router::new()
         .route("/", get(static_files::serve))
         .route("/{*path}", get(static_files::serve))
-        .route("/api/auth/login", post(login_handler))
-        .route("/api/auth/change-password", post(change_password_handler))
+        .route("/api/auth/status", get(auth_status_handler))
+        .route(
+            "/api/auth/passkey/register/options",
+            post(passkey_register_options_handler),
+        )
+        .route(
+            "/api/auth/passkey/register/verify",
+            post(passkey_register_verify_handler),
+        )
+        .route(
+            "/api/auth/passkey/login/options",
+            post(passkey_login_options_handler),
+        )
+        .route(
+            "/api/auth/passkey/login/verify",
+            post(passkey_login_verify_handler),
+        )
         .route("/api/auth/logout", post(logout_handler))
         .route("/api/auth/me", get(me_handler))
-        .route("/api/auth/api-keys", get(list_api_keys_handler).post(issue_api_key_handler))
+        .route("/api/auth/user", put(update_user_handler))
+        .route("/api/auth/passkeys", get(list_passkeys_handler))
+        .route(
+            "/api/auth/passkeys/{id}",
+            put(rename_passkey_handler).delete(delete_passkey_handler),
+        )
+        .route(
+            "/api/auth/api-keys",
+            get(list_api_keys_handler).post(issue_api_key_handler),
+        )
         .route("/api/auth/api-keys/{id}", delete(revoke_api_key_handler))
         .route("/api/controller", any(proxy::proxy_handler))
         .route("/api/controller/{*rest}", any(proxy::proxy_handler))
-        .with_state(state);
+        .with_state(state.clone());
+
+    let app = if base_path.is_empty() {
+        inner
+    } else {
+        let redirect_target = format!("{base_path}/");
+        let slash_route = format!("{base_path}/");
+        Router::new()
+            .route(
+                "/",
+                get(move || async move { axum::response::Redirect::temporary(&redirect_target) }),
+            )
+            .route(&slash_route, get(static_files::serve).with_state(state))
+            .nest(&base_path, inner)
+    };
 
     println!("zt-console listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
 
-#[derive(serde::Deserialize)]
-struct LoginReq {
-    user: String,
-    pass: String,
+async fn auth_status_handler(State(st): State<AppState>) -> Response {
+    Json(st.auth.status()).into_response()
 }
 
-async fn login_handler(State(st): State<AppState>, Json(req): Json<LoginReq>) -> Response {
-    match st.auth.login(&req.user, &req.pass) {
-        Some((token, must_change)) => {
-            let cookie = format!(
-                "zt_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-                token,
-                60 * 60 * 24 * 7
+#[derive(Default, serde::Deserialize)]
+struct RegisterOptionsReq {
+    #[serde(rename = "setupToken", default)]
+    setup_token: Option<String>,
+}
+
+async fn passkey_register_options_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<RegisterOptionsReq>>,
+) -> Response {
+    let session_tok = extract_token(&headers);
+    let setup_tok = body.and_then(|b| b.0.setup_token);
+    match st
+        .auth
+        .begin_register(session_tok.as_deref(), setup_tok.as_deref())
+    {
+        Ok(opts) => Json(opts).into_response(),
+        Err(e) => auth_error_response(e),
+    }
+}
+
+async fn passkey_register_verify_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<auth::RegisterFinishReq>,
+) -> Response {
+    let session_tok = extract_token(&headers);
+    match st.auth.finish_register(session_tok.as_deref(), req) {
+        Ok((cred, new_session, user, rp_id)) => {
+            let mut r = Json(json!({
+                "ok": true,
+                "credential": cred,
+                "user": {
+                    "id": user.id,
+                    "name": user.name,
+                    "displayName": user.display_name,
+                    "rpId": rp_id,
+                    "passkeyName": cred.name,
+                }
+            }))
+            .into_response();
+            if let Some(tok) = new_session {
+                let cookie = build_session_cookie(
+                    &tok,
+                    60 * 60 * 24 * 7,
+                    st.cookie_path(),
+                    st.auth.is_https_origin(),
+                );
+                r.headers_mut().insert(
+                    header::SET_COOKIE,
+                    header::HeaderValue::from_str(&cookie).unwrap(),
+                );
+            }
+            r
+        }
+        Err(e) => auth_error_response(e),
+    }
+}
+
+async fn passkey_login_options_handler(State(st): State<AppState>) -> Response {
+    match st.auth.begin_login() {
+        Ok(opts) => Json(opts).into_response(),
+        Err(e) => auth_error_response(e),
+    }
+}
+
+async fn passkey_login_verify_handler(
+    State(st): State<AppState>,
+    Json(req): Json<auth::LoginFinishReq>,
+) -> Response {
+    match st.auth.finish_login(req) {
+        Ok((token, user, passkey_name, rp_id)) => {
+            let cookie = build_session_cookie(
+                &token,
+                60 * 60 * 24 * 7,
+                st.cookie_path(),
+                st.auth.is_https_origin(),
             );
-            let mut r = Json(json!({ "ok": true, "must_change": must_change })).into_response();
+            let mut r = Json(json!({
+                "ok": true,
+                "user": {
+                    "id": user.id,
+                    "name": user.name,
+                    "displayName": user.display_name,
+                    "rpId": rp_id,
+                    "passkeyName": passkey_name,
+                }
+            }))
+            .into_response();
             r.headers_mut().insert(
                 header::SET_COOKIE,
                 header::HeaderValue::from_str(&cookie).unwrap(),
             );
             r
         }
-        None => {
-            let mut r = Json(json!({ "error": "invalid credentials" })).into_response();
-            *r.status_mut() = StatusCode::UNAUTHORIZED;
-            r
-        }
+        Err(e) => auth_error_response(e),
     }
-}
-
-#[derive(serde::Deserialize)]
-struct ChangeReq {
-    current: String,
-    #[serde(rename = "new")]
-    new: String,
-}
-
-async fn change_password_handler(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<ChangeReq>,
-) -> Response {
-    let token = extract_token(&headers);
-    if token.as_ref().map(|t| st.auth.valid(t)).unwrap_or(false) {
-        if st.auth.change_password(token.as_ref().unwrap(), &req.current, &req.new) {
-            return Json(json!({ "ok": true })).into_response();
-        }
-        let mut r = Json(json!({ "error": "current password incorrect" })).into_response();
-        *r.status_mut() = StatusCode::BAD_REQUEST;
-        return r;
-    }
-    let mut r = Json(json!({ "error": "unauthorized" })).into_response();
-    *r.status_mut() = StatusCode::UNAUTHORIZED;
-    r
 }
 
 async fn logout_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(t) = extract_token(&headers) {
         st.auth.logout(&t);
     }
-    let cookie = "zt_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0";
+    let cookie = build_session_cookie("", 0, st.cookie_path(), st.auth.is_https_origin());
     let mut r = Json(json!({ "ok": true })).into_response();
     r.headers_mut().insert(
         header::SET_COOKIE,
-        header::HeaderValue::from_str(cookie).unwrap(),
+        header::HeaderValue::from_str(&cookie).unwrap(),
     );
     r
 }
@@ -193,21 +319,100 @@ async fn me_handler(State(st): State<AppState>, headers: HeaderMap) -> Response 
     // /me is a session-only endpoint (the web UI checks login state).
     // API keys must NOT be usable here — they are scoped to ZeroTier
     // management only (/api/controller/*), not to system/admin endpoints.
-    match extract_token(&headers) {
-        Some(t) if st.auth.valid(&t) => {
-            let u = st.auth.user_by_token(&t);
-            Json(json!({
-                "user": u.as_ref().map(|x| x.username.clone()).unwrap_or_else(|| "admin".into()),
-                "authed": true,
-                "must_change": u.map(|x| x.must_change).unwrap_or(false)
-            }))
-            .into_response()
-        }
-        _ => {
+    match extract_token(&headers).and_then(|t| st.auth.session_info(&t)) {
+        Some(info) => Json(json!({
+            "authed": true,
+            "user": {
+                "id": info.user.id,
+                "name": info.user.name,
+                "displayName": info.user.display_name,
+                "rpId": info.rp_id,
+                "passkeyName": info.passkey_name,
+                "credentialId": info.credential_id,
+            }
+        }))
+        .into_response(),
+        None => {
             let mut r = Json(json!({ "authed": false })).into_response();
             *r.status_mut() = StatusCode::UNAUTHORIZED;
             r
         }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct UpdateUserReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "displayName", default)]
+    display_name: Option<String>,
+}
+
+async fn update_user_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateUserReq>,
+) -> Response {
+    if !extract_token(&headers)
+        .map(|t| st.auth.valid(&t))
+        .unwrap_or(false)
+    {
+        return unauthorized();
+    }
+    match st
+        .auth
+        .update_user(req.name.as_deref(), req.display_name.as_deref())
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => auth_error_response(e),
+    }
+}
+
+async fn list_passkeys_handler(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !extract_token(&headers)
+        .map(|t| st.auth.valid(&t))
+        .unwrap_or(false)
+    {
+        return unauthorized();
+    }
+    Json(st.auth.list_passkeys()).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct RenamePasskeyReq {
+    name: String,
+}
+
+async fn rename_passkey_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RenamePasskeyReq>,
+) -> Response {
+    if !extract_token(&headers)
+        .map(|t| st.auth.valid(&t))
+        .unwrap_or(false)
+    {
+        return unauthorized();
+    }
+    match st.auth.rename_passkey(&id, &req.name) {
+        Ok(cred) => Json(cred).into_response(),
+        Err(e) => auth_error_response(e),
+    }
+}
+
+async fn delete_passkey_handler(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let t = match extract_token(&headers) {
+        Some(t) if st.auth.valid(&t) => t,
+        _ => return unauthorized(),
+    };
+    match st.auth.delete_passkey(&t, &id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => auth_error_response(e),
     }
 }
 
@@ -220,12 +425,10 @@ async fn list_api_keys_handler(State(st): State<AppState>, headers: HeaderMap) -
     // Listing keys is a session-only operation. API keys themselves must not
     // be able to enumerate/manage keys (no self-replication, and they are
     // scoped strictly to ZeroTier management endpoints).
-    let t = match extract_token(&headers) {
-        Some(t) if st.auth.valid(&t) => t,
-        _ => return unauthorized(),
-    };
-    let _ = t;
-    Json(st.auth.list_api_keys()).into_response()
+    match extract_token(&headers) {
+        Some(t) if st.auth.valid(&t) => Json(st.auth.list_api_keys()).into_response(),
+        _ => unauthorized(),
+    }
 }
 
 async fn issue_api_key_handler(
@@ -240,8 +443,8 @@ async fn issue_api_key_handler(
     };
     let created_by = st
         .auth
-        .user_by_token(&t)
-        .map(|u| u.username)
+        .session_info(&t)
+        .map(|info| info.user.name)
         .unwrap_or_else(|| "admin".to_string());
     match st.auth.issue_api_key(&req.name, &created_by) {
         Some(k) => Json(json!({
@@ -266,16 +469,16 @@ async fn revoke_api_key_handler(
     Path(id): Path<String>,
 ) -> Response {
     // Revoking requires an interactive session (not an API key).
-    let t = match extract_token(&headers) {
-        Some(t) if st.auth.valid(&t) => t,
-        _ => return unauthorized(),
-    };
-    let _ = t;
-    if st.auth.revoke_api_key(&id) {
-        Json(json!({ "ok": true })).into_response()
-    } else {
-        let mut r = Json(json!({ "error": "key not found" })).into_response();
-        *r.status_mut() = StatusCode::NOT_FOUND;
-        r
+    match extract_token(&headers) {
+        Some(t) if st.auth.valid(&t) => {
+            if st.auth.revoke_api_key(&id) {
+                Json(json!({ "ok": true })).into_response()
+            } else {
+                let mut r = Json(json!({ "error": "key not found" })).into_response();
+                *r.status_mut() = StatusCode::NOT_FOUND;
+                r
+            }
+        }
+        _ => unauthorized(),
     }
 }
