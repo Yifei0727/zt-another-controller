@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "zerotier-controller",
+  "displayName": "ZeroTier Controller",
+  "version": "1.0.0",
+  "description": "Manage self-hosted ZeroTier networks, members, peers, moons, and flow rules via tiered L1-L4 MCP tools with automatic AK/SK token rotation.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "列出当前 ZeroTier 网络与所有中继连接 (relay) 的成员延迟",
+    "为新设备预授权并设置 2 小时临时访问权限",
+    "检查本机 ZeroTier 节点状态、Moon 挂载与 Prometheus 指标"
+  ],
+  "author": {
+    "name": "Yifei0727",
+    "url": "https://github.com/Yifei0727"
+  },
+  "homepage": "https://github.com/Yifei0727/zt-another-controller",
+  "repository": "https://github.com/Yifei0727/zt-another-controller",
+  "license": "MIT",
+  "keywords": [
+    "zerotier",
+    "vpn",
+    "networking",
+    "controller",
+    "sdn"
+  ]
+}

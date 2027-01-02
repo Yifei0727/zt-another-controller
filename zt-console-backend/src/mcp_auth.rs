@@ -21,6 +21,9 @@ pub const DEFAULT_REFRESH_TTL_SECS: u64 = 604_800; // 7d
 pub const MIN_REFRESH_TTL_SECS: u64 = 300; // 5m
 pub const MAX_REFRESH_TTL_SECS: u64 = 31_536_000; // 365d
 
+/// 固定策略：AK 超过 30 天无访问自动禁用，需在控制台重新签发授权。
+pub const AK_IDLE_TIMEOUT_SECS: u64 = 30 * 86_400;
+
 const PRUNE_GRACE_SECS: u64 = 86_400; // keep expired tokens for 24h for diagnostics/reuse checks
 const LAST_USED_PERSIST_INTERVAL_SECS: u64 = 60;
 
@@ -100,6 +103,8 @@ struct McpClient {
     created_at: u64,
     #[serde(default)]
     expires_at: Option<u64>,
+    #[serde(default)]
+    disabled_reason: Option<String>,
     #[serde(default = "default_system")]
     created_by: String,
     #[serde(default)]
@@ -107,9 +112,24 @@ struct McpClient {
 }
 
 impl McpClient {
+    fn last_activity_at(&self) -> u64 {
+        self.last_used_at.unwrap_or(self.created_at)
+    }
+
+    fn is_idle_expired(&self, now: u64) -> bool {
+        self.status == "active"
+            && now.saturating_sub(self.last_activity_at()) >= AK_IDLE_TIMEOUT_SECS
+    }
+
     fn to_public(&self, active_tokens: usize) -> McpClientPublic {
         let level = highest_level(&self.scopes).to_string();
         let preset = matched_preset(&self.scopes).map(|s| s.to_string());
+        let active = self.status == "active";
+        let idle_expires_at = if active {
+            Some(self.last_activity_at().saturating_add(AK_IDLE_TIMEOUT_SECS))
+        } else {
+            None
+        };
         McpClientPublic {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -122,10 +142,13 @@ impl McpClient {
             access_ttl_secs: self.access_ttl_secs,
             refresh_ttl_secs: self.refresh_ttl_secs,
             status: self.status.clone(),
-            active: self.status == "active",
+            active,
             active_tokens,
             created_at: self.created_at,
             expires_at: self.expires_at,
+            disabled_reason: self.disabled_reason.clone(),
+            idle_timeout_secs: AK_IDLE_TIMEOUT_SECS,
+            idle_expires_at,
             created_by: self.created_by.clone(),
             last_used_at: self.last_used_at,
         }
@@ -183,6 +206,12 @@ pub struct McpClientPublic {
     pub created_at: u64,
     #[serde(rename = "expiresAt")]
     pub expires_at: Option<u64>,
+    #[serde(rename = "disabledReason")]
+    pub disabled_reason: Option<String>,
+    #[serde(rename = "idleTimeoutSecs")]
+    pub idle_timeout_secs: u64,
+    #[serde(rename = "idleExpiresAt")]
+    pub idle_expires_at: Option<u64>,
     #[serde(rename = "createdBy")]
     pub created_by: String,
     #[serde(rename = "lastUsedAt")]
@@ -268,6 +297,31 @@ fn prune_stale_tokens(tokens: &mut Vec<McpTokenRecord>, now: u64) -> bool {
     tokens.len() != before
 }
 
+fn sweep_idle_clients(
+    clients: &mut [McpClient],
+    tokens: &mut [McpTokenRecord],
+    now: u64,
+) -> (bool, bool) {
+    let mut clients_changed = false;
+    let mut tokens_changed = false;
+    for c in clients.iter_mut() {
+        if c.is_idle_expired(now) {
+            let expired_at = c.last_activity_at().saturating_add(AK_IDLE_TIMEOUT_SECS).min(now);
+            c.status = "disabled".to_string();
+            c.disabled_reason = Some("idle_timeout".to_string());
+            c.expires_at = Some(expired_at);
+            clients_changed = true;
+            for t in tokens.iter_mut() {
+                if t.client_id == c.id && !t.revoked {
+                    t.revoked = true;
+                    tokens_changed = true;
+                }
+            }
+        }
+    }
+    (clients_changed, tokens_changed)
+}
+
 // ============================================================================
 // McpAuthState 实现
 //   锁纪律：若需同时持有两把锁，严格按 `clients` -> `tokens` 顺序加锁；
@@ -301,7 +355,16 @@ impl McpAuthState {
         let mut tokens = read_tokens(&tokens_path).unwrap_or_default();
 
         let now = now_secs();
-        if prune_stale_tokens(&mut tokens, now) {
+        let (clients_swept, tokens_swept) = sweep_idle_clients(&mut clients, &mut tokens, now);
+        if clients_swept {
+            let _ = atomic_write(
+                &clients_path,
+                &McpClientsFile {
+                    clients: clients.clone(),
+                },
+            );
+        }
+        if prune_stale_tokens(&mut tokens, now) || tokens_swept {
             let _ = atomic_write(
                 &tokens_path,
                 &McpTokensFile {
@@ -376,6 +439,7 @@ impl McpAuthState {
             status: "active".to_string(),
             created_at,
             expires_at: None,
+            disabled_reason: None,
             created_by: created_by.to_string(),
             last_used_at: None,
         };
@@ -393,8 +457,15 @@ impl McpAuthState {
 
     pub fn list_clients(&self) -> Vec<McpClientPublic> {
         let now = now_secs();
-        let clients = self.clients.lock().unwrap();
-        let tokens = self.tokens.lock().unwrap();
+        let mut clients = self.clients.lock().unwrap();
+        let mut tokens = self.tokens.lock().unwrap();
+        let (clients_swept, tokens_swept) = sweep_idle_clients(&mut clients, &mut tokens, now);
+        if clients_swept {
+            let _ = self.save_clients(&clients);
+        }
+        if tokens_swept {
+            let _ = self.save_tokens(&tokens);
+        }
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for t in tokens.iter() {
             if !t.revoked && t.expires_at > now {
@@ -418,10 +489,23 @@ impl McpAuthState {
     ) -> Result<McpClientPublic, AuthError> {
         let now = now_secs();
         let mut clients = self.clients.lock().unwrap();
+        let mut tokens = self.tokens.lock().unwrap();
+        let (clients_swept, tokens_swept) = sweep_idle_clients(&mut clients, &mut tokens, now);
+        if clients_swept {
+            let _ = self.save_clients(&clients);
+        }
+        if tokens_swept {
+            let _ = self.save_tokens(&tokens);
+        }
+
         let idx = clients
             .iter()
             .position(|c| c.id == id && c.status == "active")
-            .ok_or_else(|| AuthError::CredentialNotFound("MCP 授权不存在或已禁用".into()))?;
+            .ok_or_else(|| {
+                AuthError::CredentialNotFound(
+                    "MCP 授权不存在或已禁用（超过 30 天无访问需重新授权）".into(),
+                )
+            })?;
 
         let new_scopes = match scopes {
             Some(s) => normalize_scopes(s, false)?,
@@ -449,7 +533,6 @@ impl McpAuthState {
             return Err(AuthError::Internal(format!("保存 MCP 授权失败: {e}")));
         }
 
-        let tokens = self.tokens.lock().unwrap();
         let active_tokens = tokens
             .iter()
             .filter(|t| t.client_id == id && !t.revoked && t.expires_at > now)
@@ -489,11 +572,14 @@ impl McpAuthState {
             .ok_or_else(|| AuthError::CredentialNotFound("MCP 授权不存在或已禁用".into()))?;
         let old_status = clients[idx].status.clone();
         let old_exp = clients[idx].expires_at;
+        let old_reason = clients[idx].disabled_reason.clone();
         clients[idx].status = "disabled".to_string();
         clients[idx].expires_at = Some(now);
+        clients[idx].disabled_reason = Some("revoked".to_string());
         if let Err(e) = self.save_clients(&clients) {
             clients[idx].status = old_status;
             clients[idx].expires_at = old_exp;
+            clients[idx].disabled_reason = old_reason;
             return Err(AuthError::Internal(format!("吊销 MCP 授权失败: {e}")));
         }
 
@@ -520,13 +606,31 @@ impl McpAuthState {
         let sk_hash = sha256_hex(sk);
         let now = now_secs();
 
+        // 严格保持 clients -> tokens 加锁顺序。
+        let mut clients = self.clients.lock().unwrap();
+        let mut tokens = self.tokens.lock().unwrap();
+        let (clients_swept, tokens_swept) = sweep_idle_clients(&mut clients, &mut tokens, now);
+        if clients_swept {
+            let _ = self.save_clients(&clients);
+        }
+        if tokens_swept {
+            let _ = self.save_tokens(&tokens);
+        }
+
         let (client_id, scopes, at_ttl, rt_ttl) = {
-            let mut clients = self.clients.lock().unwrap();
             let c = clients
                 .iter_mut()
-                .find(|c| c.status == "active" && c.ak == ak)
+                .find(|c| c.ak == ak)
                 .ok_or_else(|| AuthError::Unauthorized("无效的 AK 或 SK".into()))?;
             if !ct_eq(sk_hash.as_bytes(), c.sk_hash.as_bytes()) {
+                return Err(AuthError::Unauthorized("无效的 AK 或 SK".into()));
+            }
+            if c.status != "active" {
+                if c.disabled_reason.as_deref() == Some("idle_timeout") {
+                    return Err(AuthError::Unauthorized(
+                        "AK 超过 30 天无访问已自动禁用，请在控制台重新授权".into(),
+                    ));
+                }
                 return Err(AuthError::Unauthorized("无效的 AK 或 SK".into()));
             }
             c.last_used_at = Some(now);
@@ -546,36 +650,33 @@ impl McpAuthState {
         let at_exp = now.saturating_add(at_ttl);
         let rt_exp = now.saturating_add(rt_ttl);
 
-        {
-            let mut tokens = self.tokens.lock().unwrap();
-            prune_stale_tokens(&mut tokens, now);
-            tokens.push(McpTokenRecord {
-                id: format!("tok_{}", random_hex(8)),
-                family_id: family_id.clone(),
-                client_id: client_id.clone(),
-                kind: "access".to_string(),
-                hash: sha256_hex(&access_raw),
-                scopes: scopes.clone(),
-                issued_at: now,
-                expires_at: at_exp,
-                revoked: false,
-                used_at: None,
-            });
-            tokens.push(McpTokenRecord {
-                id: format!("tok_{}", random_hex(8)),
-                family_id,
-                client_id,
-                kind: "refresh".to_string(),
-                hash: sha256_hex(&refresh_raw),
-                scopes: scopes.clone(),
-                issued_at: now,
-                expires_at: rt_exp,
-                revoked: false,
-                used_at: None,
-            });
-            if let Err(e) = self.save_tokens(&tokens) {
-                return Err(AuthError::Internal(format!("签发令牌失败: {e}")));
-            }
+        prune_stale_tokens(&mut tokens, now);
+        tokens.push(McpTokenRecord {
+            id: format!("tok_{}", random_hex(8)),
+            family_id: family_id.clone(),
+            client_id: client_id.clone(),
+            kind: "access".to_string(),
+            hash: sha256_hex(&access_raw),
+            scopes: scopes.clone(),
+            issued_at: now,
+            expires_at: at_exp,
+            revoked: false,
+            used_at: None,
+        });
+        tokens.push(McpTokenRecord {
+            id: format!("tok_{}", random_hex(8)),
+            family_id,
+            client_id,
+            kind: "refresh".to_string(),
+            hash: sha256_hex(&refresh_raw),
+            scopes: scopes.clone(),
+            issued_at: now,
+            expires_at: rt_exp,
+            revoked: false,
+            used_at: None,
+        });
+        if let Err(e) = self.save_tokens(&tokens) {
+            return Err(AuthError::Internal(format!("签发令牌失败: {e}")));
         }
 
         Ok(TokenPairResp {
@@ -603,8 +704,15 @@ impl McpAuthState {
         let now = now_secs();
 
         // 严格保持 clients -> tokens 加锁顺序。
-        let clients = self.clients.lock().unwrap();
+        let mut clients = self.clients.lock().unwrap();
         let mut tokens = self.tokens.lock().unwrap();
+        let (clients_swept, tokens_swept) = sweep_idle_clients(&mut clients, &mut tokens, now);
+        if clients_swept {
+            let _ = self.save_clients(&clients);
+        }
+        if tokens_swept {
+            let _ = self.save_tokens(&tokens);
+        }
 
         let idx = tokens
             .iter()
@@ -625,21 +733,29 @@ impl McpAuthState {
             ));
         }
 
-        if tokens[idx].revoked || now >= tokens[idx].expires_at {
-            return Err(AuthError::Unauthorized("refresh token 无效或已过期".into()));
-        }
-
         let client_id = tokens[idx].client_id.clone();
         let family_id = tokens[idx].family_id.clone();
         let fixed_rt_exp = tokens[idx].expires_at;
 
-        let client = clients
+        if let Some(c) = clients.iter().find(|c| c.id == client_id) {
+            if c.status != "active" && c.disabled_reason.as_deref() == Some("idle_timeout") {
+                return Err(AuthError::Unauthorized(
+                    "AK 超过 30 天无访问已自动禁用，请在控制台重新授权".into(),
+                ));
+            }
+        }
+
+        if tokens[idx].revoked || now >= tokens[idx].expires_at {
+            return Err(AuthError::Unauthorized("refresh token 无效或已过期".into()));
+        }
+
+        let client_idx = clients
             .iter()
-            .find(|c| c.id == client_id && c.status == "active")
+            .position(|c| c.id == client_id && c.status == "active")
             .ok_or_else(|| AuthError::Unauthorized("MCP 授权已被禁用".into()))?;
 
         if let Some(ak) = optional_ak.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            if client.ak != ak {
+            if clients[client_idx].ak != ak {
                 return Err(AuthError::Unauthorized("AK 与 refresh token 不匹配".into()));
             }
         }
@@ -653,8 +769,9 @@ impl McpAuthState {
             }
         }
 
-        let scopes = client.scopes.clone();
-        let at_exp = std::cmp::min(now.saturating_add(client.access_ttl_secs), fixed_rt_exp);
+        let scopes = clients[client_idx].scopes.clone();
+        let access_ttl_secs = clients[client_idx].access_ttl_secs;
+        let at_exp = std::cmp::min(now.saturating_add(access_ttl_secs), fixed_rt_exp);
         let access_raw = format!("ztma_{}", random_hex(32));
         let refresh_raw = format!("ztmr_{}", random_hex(32));
 
@@ -687,6 +804,8 @@ impl McpAuthState {
         if let Err(e) = self.save_tokens(&tokens) {
             return Err(AuthError::Internal(format!("刷新令牌失败: {e}")));
         }
+        clients[client_idx].last_used_at = Some(now);
+        let _ = self.save_clients(&clients);
 
         Ok(TokenPairResp {
             token_type: "Bearer",
@@ -738,7 +857,15 @@ impl McpAuthState {
 
         // 严格保持 clients -> tokens 加锁顺序。
         let mut clients = self.clients.lock().unwrap();
-        let tokens = self.tokens.lock().unwrap();
+        let mut tokens = self.tokens.lock().unwrap();
+        let (clients_swept, tokens_swept) = sweep_idle_clients(&mut clients, &mut tokens, now);
+        if clients_swept {
+            let _ = self.save_clients(&clients);
+        }
+        if tokens_swept {
+            let _ = self.save_tokens(&tokens);
+        }
+
         let rec = tokens.iter().find(|t| {
             t.kind == "access"
                 && !t.revoked
@@ -1006,6 +1133,101 @@ mod tests {
             .unwrap();
         assert_eq!(l4.client.preset.as_deref(), Some("L4"));
         assert_eq!(l4.client.scopes.len(), 6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ak_idle_30_days_auto_disables_and_revokes_tokens() {
+        let dir = test_dir("idle_30d");
+        let st = McpAuthState::new(dir.to_str().unwrap());
+
+        let created = st
+            .create_client("闲置测试代理", &["L1".into()], &[], Some(300), Some(3600), "admin")
+            .unwrap();
+        assert_eq!(created.client.idle_timeout_secs, AK_IDLE_TIMEOUT_SECS);
+        assert!(created.client.idle_expires_at.is_some());
+        assert!(created.client.last_used_at.is_none());
+
+        // Exchange updates last_used_at.
+        let pair1 = st.exchange_ak_sk(&created.client.ak, &created.sk).unwrap();
+        let listed = st.list_clients();
+        assert!(listed[0].last_used_at.is_some());
+
+        // Move last_used_at back by 100s -> verify_access_token persists new last_used_at.
+        let earlier = now_secs().saturating_sub(100);
+        {
+            let mut clients = st.clients.lock().unwrap();
+            clients[0].last_used_at = Some(earlier);
+        }
+        assert!(st.verify_access_token(&pair1.access_token).is_some());
+        assert!(st.list_clients()[0].last_used_at.unwrap() > earlier);
+
+        // Move last_used_at back by 100s -> refresh_access_token also updates last_used_at.
+        {
+            let mut clients = st.clients.lock().unwrap();
+            clients[0].last_used_at = Some(earlier);
+        }
+        let pair2 = st
+            .refresh_access_token(&pair1.refresh_token, Some(&created.client.ak))
+            .unwrap();
+        assert!(st.list_clients()[0].last_used_at.unwrap() > earlier);
+
+        // Push last_used_at beyond 30 days -> verify, refresh, exchange, update all reject and persist disabled state.
+        let stale = now_secs().saturating_sub(AK_IDLE_TIMEOUT_SECS + 5);
+        {
+            let mut clients = st.clients.lock().unwrap();
+            clients[0].last_used_at = Some(stale);
+            st.save_clients(&clients).unwrap();
+        }
+        assert!(st.verify_access_token(&pair2.access_token).is_none());
+        let list_after = st.list_clients();
+        assert!(!list_after[0].active);
+        assert_eq!(list_after[0].disabled_reason.as_deref(), Some("idle_timeout"));
+        assert!(list_after[0].idle_expires_at.is_none());
+
+        let refresh_err = st
+            .refresh_access_token(&pair2.refresh_token, Some(&created.client.ak))
+            .unwrap_err();
+        assert!(matches!(refresh_err, AuthError::Unauthorized(ref m) if m.contains("30 天")));
+
+        let ex_err = st.exchange_ak_sk(&created.client.ak, &created.sk).unwrap_err();
+        assert!(matches!(ex_err, AuthError::Unauthorized(ref m) if m.contains("30 天")));
+
+        // Wrong SK does not leak idle_timeout reason.
+        let wrong_err = st.exchange_ak_sk(&created.client.ak, "ztsk_wrong").unwrap_err();
+        assert!(matches!(wrong_err, AuthError::Unauthorized(ref m) if !m.contains("30 天")));
+
+        assert!(matches!(
+            st.update_client(&created.client.id, Some("x"), None, None, None, None),
+            Err(AuthError::CredentialNotFound(_))
+        ));
+
+        // Reloading from disk preserves disabled_reason.
+        let st_reload = McpAuthState::new(dir.to_str().unwrap());
+        let reloaded = st_reload.list_clients();
+        assert!(!reloaded[0].active);
+        assert_eq!(reloaded[0].disabled_reason.as_deref(), Some("idle_timeout"));
+
+        // Never-used client older than 30 days since created_at is also auto-disabled.
+        let unused = st_reload
+            .create_client("从未访问代理", &["L1".into()], &[], None, None, "admin")
+            .unwrap();
+        {
+            let mut clients = st_reload.clients.lock().unwrap();
+            let c = clients.iter_mut().find(|c| c.id == unused.client.id).unwrap();
+            c.created_at = now_secs().saturating_sub(AK_IDLE_TIMEOUT_SECS + 1);
+            c.last_used_at = None;
+            st_reload.save_clients(&clients).unwrap();
+        }
+        let unused_err = st_reload
+            .exchange_ak_sk(&unused.client.ak, &unused.sk)
+            .unwrap_err();
+        assert!(matches!(unused_err, AuthError::Unauthorized(ref m) if m.contains("30 天")));
+        let final_list = st_reload.list_clients();
+        let u_pub = final_list.iter().find(|c| c.id == unused.client.id).unwrap();
+        assert!(!u_pub.active);
+        assert_eq!(u_pub.disabled_reason.as_deref(), Some("idle_timeout"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

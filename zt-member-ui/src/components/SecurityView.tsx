@@ -554,7 +554,7 @@ curl -sS -X POST '${mcpUrl}' \\
   return (
     <div className="space-y-5 text-xs">
       <p className="text-[var(--muted-foreground)] leading-relaxed">
-        为每个智能体单独签发一对 AK/SK，支持按 <strong>L1–L4 能力等级</strong>预设或自由组合 6 项原子能力与网络白名单；Access/Refresh Token 自动轮换并检测重用。
+        为每个智能体单独签发一对 AK/SK，支持按 <strong>L1–L4 能力等级</strong>预设或自由组合 6 项原子能力与网络白名单；Access/Refresh Token 自动轮换并检测重用。<strong>AK 超过 30 天无访问将自动禁用，需重新签发授权。</strong>
       </p>
 
       {mcpUrl && (
@@ -769,11 +769,28 @@ curl -sS -X POST '${mcpUrl}' \\
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-semibold text-sm">{c.name}</span>
-                        <span
-                          className={`${c.active ? 'badge-success' : 'badge-muted'} px-2 py-0.5 rounded-full`}
-                        >
-                          {c.active ? '有效' : '已禁用'}
-                        </span>
+                        {c.active ? (
+                          <span className="badge-success px-2 py-0.5 rounded-full">有效</span>
+                        ) : c.disabledReason === 'idle_timeout' ? (
+                          <span className="badge-warning px-2 py-0.5 rounded-full">
+                            30天无访问已自动禁用
+                          </span>
+                        ) : (
+                          <span className="badge-muted px-2 py-0.5 rounded-full">已吊销</span>
+                        )}
+                        {c.active && c.idleExpiresAt != null && (() => {
+                          const remSecs = Math.max(0, c.idleExpiresAt - Math.floor(Date.now() / 1000))
+                          const days = Math.floor(remSecs / 86400)
+                          const hours = Math.max(1, Math.floor(remSecs / 3600))
+                          const label = days >= 1 ? `闲置失效：剩 ${days} 天` : `闲置失效：剩 ${hours} 小时`
+                          return (
+                            <span
+                              className={`${days < 5 ? 'badge-warning' : 'badge-muted'} px-2 py-0.5 rounded-full font-mono tabular-nums`}
+                            >
+                              {label}
+                            </span>
+                          )
+                        })()}
                         <span className="font-mono text-[var(--muted-foreground)]">{c.ak}</span>
                         <button
                           type="button"
@@ -794,8 +811,13 @@ curl -sS -X POST '${mcpUrl}' \\
                         capabilities={effCaps}
                       />
                       <div className="text-[var(--muted-foreground)] font-mono pt-0.5">
-                        AT {formatDuration(c.accessTtlSecs)} / RT {formatDuration(c.refreshTtlSecs)} · 有效令牌 {c.activeTokens} · 创建 {fmt(c.createdAt)} · 最近 {fmt(c.lastUsedAt)}
+                        AT {formatDuration(c.accessTtlSecs)} / RT {formatDuration(c.refreshTtlSecs)} · 有效令牌 {c.activeTokens} · 创建 {fmt(c.createdAt)} · 最后访问：{c.lastUsedAt ? fmt(c.lastUsedAt) : '从未访问'}
                       </div>
+                      {!c.active && c.disabledReason === 'idle_timeout' && (
+                        <div className="text-xs text-[var(--warning)]">
+                          超过 30 天无访问已自动禁用{c.expiresAt ? `（${fmt(c.expiresAt)}）` : ''}，请重新签发 AK/SK 授权。
+                        </div>
+                      )}
                     </div>
                     {c.active && (
                       <div className="flex items-center gap-1.5 shrink-0">

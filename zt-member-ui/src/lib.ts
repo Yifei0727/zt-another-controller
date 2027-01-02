@@ -396,6 +396,9 @@ export interface McpClient {
   expiresAt: number | null
   createdBy: string
   lastUsedAt: number | null
+  idleTimeoutSecs?: number
+  idleExpiresAt?: number | null
+  disabledReason?: string | null
 }
 export interface McpClientCreated extends McpClient {
   sk: string

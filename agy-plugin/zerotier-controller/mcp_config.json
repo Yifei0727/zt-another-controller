@@ -1,0 +1,34 @@
+{
+  "mcpServers": {
+    "controller": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/skills/zerotier-mcp/scripts/zt-mcp.mjs",
+        "serve-stdio"
+      ],
+      "env": {
+        "ZT_MCP_BASE_URL": "${ZT_MCP_BASE_URL}",
+        "ZT_MCP_AK": "${ZT_MCP_AK}",
+        "ZT_MCP_SK": "${ZT_MCP_SK}",
+        "ZT_MCP_CACHE_DIR": "${PLUGIN_DATA}"
+      },
+      "variables": [
+        {
+          "name": "ZT_MCP_BASE_URL",
+          "title": "ZeroTier 控制台地址",
+          "description": "必填，无内置默认值。填写控制台挂载根地址（不要带末尾 /mcp），例如 https://your-host/lan/console"
+        },
+        {
+          "name": "ZT_MCP_AK",
+          "title": "MCP Access Key (AK)",
+          "description": "在控制台「授权与安全 → MCP 智能体」中按最小权限等级 (L1–L4) 签发的 AK。AK 超过 30 天无访问会自动禁用，需重新签发授权。"
+        },
+        {
+          "name": "ZT_MCP_SK",
+          "title": "MCP Secret Key (SK)",
+          "description": "与 AK 配对的一次性 SK，本地桥接脚本会自动换取并轮换短期 Token。"
+        }
+      ]
+    }
+  }
+}
