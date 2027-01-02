@@ -12,6 +12,7 @@ ZeroTier 控制器的本地 JSON API，前端用 React + TypeScript（液态玻�
 - 管理员会话：基于 WebAuthn / FIDO2 **Passkey 通行密钥**登录（支持 Touch ID / Face ID / Windows Hello / YubiKey / 跨设备扫码），会话由 HttpOnly Cookie（HTTPS 下自动带 `Secure`）维持
 - API Key 颁发：以 `Authorization: Bearer` 方式供外部程序调用 ZeroTier 管理 API
   （仅限 `/api/controller/**`，**不能**用于登录或管理系统自身）
+- MCP 智能体接入：支持 L1–L4 分级授权、AK/SK 自动换取与轮换短期 Token，AK 超过 30 天无访问自动禁用并需重新签发授权
 - 搜索、排序、按状态筛选成员
 
 ## 架构
@@ -103,7 +104,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 ## 安全说明
 
 - **Passkey / WebAuthn 鉴权**：服务端不再保存任何密码或密码哈希。采用 `ring` + `ciborium` 原生实现 WebAuthn Level 2/3 验签（支持 `EdDSA` / `ES256` / `RS256`），校验 `origin`、`rpIdHash`、`challenge`（单次消费、5 分钟 TTL）、`UP` 标志及 `signCount` 防回滚（兼容云同步 Passkey 的 `signCount=0`）。
-- **多密钥与锁死恢复**：建议登录后在「设置 → 通行密钥」再绑定一把备用设备或 YubiKey；系统禁止删除最后一把密钥。若所有设备全部遗失，在宿主机删除 `DATA_DIR/passkeys.json` 并重启服务即可重新打印绑定码。
+- **多密钥与锁死恢复**：建议登录后在「授权与安全 → 通行密钥」再绑定一把备用设备或 YubiKey；系统禁止删除最后一把密钥。若所有设备全部遗失，在宿主机删除 `DATA_DIR/passkeys.json` 并重启服务即可重新打印绑定码。
 - **存储格式**：凭据与 API Key 以 JSON 文件（`passkeys.json` / `apikeys.json` / `mcp_clients.json` / `mcp_tokens.json`）存储于 `DATA_DIR`，采用「临时文件 + rename」原子写以避免崩溃损坏；删除密钥与吊销授权均为软删除（置 `disabled` 并写入失效时间）。
   > 评估说明：保留 JSON 存储方案并复用 `reqwest`/`rustls` 已引入的 `ring` + `base64` 与纯 Rust `ciborium`，保持静态 musl 单文件二进制精简、零 OpenSSL 依赖。
 - **令牌隔离**：API Key（`ztk_...`）仅用于 `/api/controller/**`；MCP Access Token（`ztma_...`）仅用于 `/mcp`；浏览器会话 Cookie（`zt_session`）与管理接口 `/api/auth/*` 严格隔离，互不通用。
@@ -125,31 +126,74 @@ MCP 智能体（AK/SK + Refresh Token）与外部 REST API Key（`ztk_...`）共
 - **向后兼容**：旧值 `read` 自动映射为 `obs:read`；旧值 `write` 自动映射为 `obs:read + member:write + network:write + danger:delete`（共 19 个工具，不静默放开流规则或宿主机管理）。
 - **高危隔离**：代理层对所有调用方（含 Passkey 会话与 API Key）一律拒绝访问 `/config` 与 `/config/*`。
 
-## MCP 智能体接入（Streamable HTTP）
+## MCP 智能体接入
 
-后端内置无状态 MCP Streamable HTTP 服务，面向 AI 智能体开放 ZeroTier 管理工具（默认地址 `https://one.kedyy.com/lan/console/mcp`）：
+无需手动调用 `curl` 换 Token。只需 **3 步**即可让 AI 智能体安全接入本控制台（前置要求：客户端本机安装 **Node.js 18+**，零第三方依赖）：
 
-1. **签发 AK / SK**：在控制台「设置 → MCP 智能体接入（AK / SK）」中创建授权，选择能力预设或自定义组合、可选限定网络范围，并配置 **Access Token 有效期**（1 分钟–24 小时，默认 1 小时）与 **Refresh Token 有效期**（5 分钟–365 天，默认 7 天）。SK 仅在创建时显示一次。
-2. **换取令牌**（支持 JSON、`application/x-www-form-urlencoded` 及 `Authorization: Basic base64(ak:sk)`）：
+1. **在控制台签发最小权限 AK / SK**
+   打开控制台 → **授权与安全 → MCP 智能体 (AK/SK)** → 新建授权，按需选择权限等级（推荐先选 `L1 仅观测` 或 `L2 成员运维`，可选限定 `allowedNetworks`），并配置 **Access Token 有效期**（默认 1 小时，1 分钟–24 小时）与 **Refresh Token 有效期**（默认 7 天，5 分钟–365 天）。**`SK` 仅显示一次，请立即保存。**
+   > **闲置自动禁用**：每个 AK 会记录最后访问时间（`lastUsedAt`）；**超过 30 天无访问将自动禁用**并吊销名下全部令牌，需在控制台重新签发授权。
+
+2. **选择你的客户端接入（无内置默认地址，3 个变量均需显式填写）**
+   - **Antigravity（App / CLI，推荐，一行免 `git clone`）**：
+     ```bash
+     agy plugin install https://github.com/Yifei0727/zerotier-controller-agy-plugin
+     ```
+     安装后插件因声明了必填变量默认处于**停用**状态：在 **Antigravity App「Plugins → Installed」** 点击启用并在弹窗填写 `ZT_MCP_BASE_URL`（控制台根地址，**不要带末尾 `/mcp`**）、`ZT_MCP_AK`、`ZT_MCP_SK`；或在 **Antigravity CLI** 中运行 `/plugin` → **Installed** → 选中 `zerotier-controller` 按空格交互填写。详见独立插件仓库：[zerotier-controller-agy-plugin](https://github.com/Yifei0727/zerotier-controller-agy-plugin)。
+   - **Cursor / Claude Desktop / Claude Code / VS Code 等通用 MCP 客户端（免 clone 单脚本）**：
+     ```bash
+     mkdir -p ~/.local/bin
+     curl -fsSL https://raw.githubusercontent.com/Yifei0727/zerotier-controller-agy-plugin/main/skills/zerotier-mcp/scripts/zt-mcp.mjs \
+       -o ~/.local/bin/zt-mcp.mjs
+     chmod +x ~/.local/bin/zt-mcp.mjs
+     ```
+     在客户端 MCP 配置中添加（请把 `/YOUR_HOME` 改为真实绝对路径，不要写 `~`）：
+     ```json
+     {
+       "mcpServers": {
+         "zerotier-controller": {
+           "command": "node",
+           "args": ["/YOUR_HOME/.local/bin/zt-mcp.mjs", "serve-stdio"],
+           "env": {
+             "ZT_MCP_BASE_URL": "https://zt.example.com/lan/console",
+             "ZT_MCP_AK": "ztak_你的AK",
+             "ZT_MCP_SK": "ztsk_你的SK"
+           }
+         }
+       }
+     }
+     ```
+
+3. **验证是否接入成功**
+   直接向 AI 提问「列出我的 ZeroTier 网络，并检查有没有走中继（relay）的成员」，或配置上述 3 个环境变量后运行 `node ~/.local/bin/zt-mcp.mjs status`（AGY 插件安装路径为 `~/.gemini/config/plugins/zerotier-controller/skills/zerotier-mcp/scripts/zt-mcp.mjs`）自检连通性与 `list-tools` 核对授权范围。
+
+<details>
+<summary>进阶：自研客户端直接调用 Streamable HTTP 协议</summary>
+
+后端内置无状态 MCP Streamable HTTP 入口（`https://<your-host>/lan/console/mcp`）：
+
+1. **换取令牌**（支持 JSON、`application/x-www-form-urlencoded` 及 `Authorization: Basic base64(ak:sk)`）：
    ```bash
-   curl -sS -X POST 'https://one.kedyy.com/lan/console/api/mcp/token' \
+   curl -sS -X POST 'https://<your-host>/lan/console/api/mcp/token' \
      -H 'Content-Type: application/json' \
      -d '{"grant_type":"client_credentials","ak":"<AK>","sk":"<SK>"}'
    ```
-3. **刷新令牌（自动轮换 + 绝对过期上限 + 重用检测）**：
+2. **刷新令牌（自动轮换 + 绝对过期上限 + 重用检测）**：
    每次刷新都会作废旧的 Access Token 和旧 Refresh Token，并保持最初签发的绝对过期时间（`refresh_expires_at`），确保总会话时长严格受 `Refresh Token` 有效期控制。若已轮换的旧 Refresh Token 被再次使用，服务端将立即吊销该令牌族下的所有令牌。
    ```bash
-   curl -sS -X POST 'https://one.kedyy.com/lan/console/api/mcp/refresh' \
+   curl -sS -X POST 'https://<your-host>/lan/console/api/mcp/refresh' \
      -H 'Content-Type: application/json' \
      -d '{"refresh_token":"<REFRESH_TOKEN>"}'
    ```
-4. **调用 MCP 工具**（`tools/list` 仅返回已授权等级的工具，每个工具描述均带 `[等级 · 能力ID]` 前缀）：
+3. **调用 MCP 工具**（`tools/list` 仅返回已授权等级的工具，每个工具描述均带 `[等级 · 能力ID]` 前缀）：
    ```bash
-   curl -sS -X POST 'https://one.kedyy.com/lan/console/mcp' \
+   curl -sS -X POST 'https://<your-host>/lan/console/mcp' \
      -H 'Authorization: Bearer <ACCESS_TOKEN>' \
      -H 'Content-Type: application/json' \
      -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
    ```
+
+</details>
 
 ## CI / 发布
 

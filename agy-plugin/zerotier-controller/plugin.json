@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "zerotier-controller",
   "displayName": "ZeroTier Controller",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Manage self-hosted ZeroTier networks, members, peers, moons, and flow rules via tiered L1-L4 MCP tools with automatic AK/SK token rotation.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
@@ -15,7 +15,7 @@
     "url": "https://github.com/Yifei0727"
   },
   "homepage": "https://github.com/Yifei0727/zt-another-controller",
-  "repository": "https://github.com/Yifei0727/zt-another-controller",
+  "repository": "https://github.com/Yifei0727/zerotier-controller-agy-plugin",
   "license": "MIT",
   "keywords": [
     "zerotier",

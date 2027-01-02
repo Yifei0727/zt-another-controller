@@ -18,7 +18,7 @@ Operate a self-hosted ZeroTier controller (`zt-another-controller`) using tiered
 Choose whichever mode is available in the current session:
 
 ### Mode A: Native MCP Plugin Tools (AGY App / CLI / IDE)
-If the `zerotier-controller` plugin is installed and enabled locally, call the exposed `zt_*` MCP tools directly (`zerotier-controller_controller` / `zt_*`).
+If the `zerotier-controller` plugin is installed and enabled locally (direct one-line install: `agy plugin install https://github.com/Yifei0727/zerotier-controller-agy-plugin`, then enable and configure variables in App **Plugins → Installed** or CLI `/plugin`), call the exposed `zt_*` MCP tools directly (`zerotier-controller_controller` / `zt_*`).
 
 ### Mode B: Bundled Zero-Dependency CLI (Skill-Only / Remote Agents)
 When MCP tools are not directly mounted, run the bundled script `scripts/zt-mcp.mjs` (Node.js 18+, zero external dependencies).
